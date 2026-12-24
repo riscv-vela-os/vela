@@ -1259,8 +1259,12 @@ pub fn init() void {
     present = true;
     log.info("DWC2 {s} gadget initialized (mac {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
         if (usb_ncm) "NCM" else "RNDIS",
-        platform.net_mac[0], platform.net_mac[1], platform.net_mac[2],
-        platform.net_mac[3], platform.net_mac[4], platform.net_mac[5],
+        platform.net_mac[0],
+        platform.net_mac[1],
+        platform.net_mac[2],
+        platform.net_mac[3],
+        platform.net_mac[4],
+        platform.net_mac[5],
     });
 }
 

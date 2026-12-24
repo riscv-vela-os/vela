@@ -54,14 +54,16 @@ fi
 
 LOG="$(mktemp /tmp/vela-qemu.XXXXXX.log)"
 ASKPASS="$(mktemp /tmp/vela-askpass.XXXXXX.sh)"
+ASKPASS_WRONG="$(mktemp /tmp/vela-askpass-wrong.XXXXXX.sh)"
 cleanup() {
   [[ -n "${QPID:-}" ]] && kill "$QPID" 2>/dev/null || true
   [[ -n "${QPID:-}" ]] && wait "$QPID" 2>/dev/null || true
-  rm -f "$ASKPASS"
+  rm -f "$ASKPASS" "$ASKPASS_WRONG"
 }
 trap cleanup EXIT
 printf '#!/bin/sh\necho milkv\n' > "$ASKPASS"
-chmod +x "$ASKPASS"
+printf '#!/bin/sh\necho wrongpass\n' > "$ASKPASS_WRONG"
+chmod +x "$ASKPASS" "$ASKPASS_WRONG"
 
 "$QEMU" "${ARGS[@]}" < /dev/null > "$LOG" 2>&1 &
 QPID=$!
@@ -129,5 +131,25 @@ echo "$out" | grep -q 'root@vela:/d#'
 echo "$out" | grep -q '/d'
 echo "$out" | grep -q 'history'
 echo "   pwd/cd/history/prompt OK"
+
+sleep 0.5
+echo "== test 6: wrong password rejected =="
+if out="$(DISPLAY=:0 SSH_ASKPASS="$ASKPASS_WRONG" SSH_ASKPASS_REQUIRE=force \
+    setsid -w timeout 20 ssh "${SSH_OPTS[@]}" -o NumberOfPasswordPrompts=10 \
+    root@127.0.0.1 'echo SHOULD_NOT_RUN' 2>&1)"; then
+  echo "ERROR: wrong password was accepted" >&2
+  exit 1
+fi
+if echo "$out" | grep -q 'SHOULD_NOT_RUN'; then
+  echo "ERROR: command ran despite wrong password" >&2
+  exit 1
+fi
+echo "   wrong password rejected OK"
+
+sleep 0.5
+echo "== test 7: server still accepts valid login =="
+out="$(run_ssh root@127.0.0.1 'echo AFTER_WRONG_OK')"
+echo "$out" | grep -q 'AFTER_WRONG_OK'
+echo "   reconnect after failed auth OK"
 
 echo "ALL QEMU/SSH TESTS PASSED (platform=$PLATFORM)"

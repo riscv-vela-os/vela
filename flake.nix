@@ -1,5 +1,5 @@
 {
-  description = "zv6";
+  description = "Vela: RISC-V operating system for Milk-V Duo 256M and QEMU";
   inputs.nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
   outputs =
     {
@@ -19,7 +19,7 @@
         in
         {
           devShells.default = pkgs.mkShellNoCC {
-            name = "zv6";
+            name = "vela";
             packages = with pkgs; [
               zig
               zls

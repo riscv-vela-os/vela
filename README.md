@@ -1,5 +1,7 @@
 # Vela：面向 Milk-V Duo 256M 的 RISC-V 操作系统
 
+> 代码仓库：<https://github.com/riscv-vela-os/vela> · 安全说明：[SECURITY.md](SECURITY.md)
+
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
 - **目标平台**：Milk-V Duo 256M（Sophgo SG2002，T-Head C906 RV64GC，256 MiB DRAM）+ QEMU `virt`（自动化测试与开发）
@@ -11,7 +13,7 @@
 - **默认凭据**：用户名 `root`，密码 `milkv`（与官方 Milk-V 镜像默认密码一致；在 `user/sshd.zig` 中修改）
 - **项目名称**：**Vela**（代码/主机名/命令标识统一使用小写 `vela`）
 
-> ⚠️ **安全提示**：这是教学/实验性质的操作系统。主机密钥是编译进内核的固定演示密钥，密码明文校验且默认公开，没有 rekey、端口转发、SCP/SFTP；请勿暴露到不可信网络。详见 [限制与安全](#限制与安全)。
+> ⚠️ **安全提示**：这是教学/实验性质的操作系统。主机密钥是编译进内核的固定演示密钥，默认密码 `milkv` 公开且静态写入镜像；没有 rekey、端口转发、SCP/SFTP。`sshd` 启用了 Zig `ReleaseSafe` 运行时边界检查、常量时间密码/MAC 比较，并在单连接认证失败 6 次后断开，但仍**请勿暴露到不可信网络**。详见 [SECURITY.md](SECURITY.md) 与 [限制与安全](#限制与安全)。
 >
 > Vela 是一个独立实现、基于 xv6 架构与接口的操作系统；对照官方 Milk-V Duo 256M 文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 
@@ -102,7 +104,7 @@ zig build ssh-host-test              # 原生主机 SSH 协议测试服务，监
 
 | 文件（`zig-out/duo/`） | 说明 |
 |---|---|
-| `boot.sd` | **官方启动流程使用**：FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，gzip 压缩内核，`load/entry=0x80200000`，CRC32/SHA-256 校验，内嵌官方 DTB；约 190 KB |
+| `boot.sd` | **官方启动流程使用**：FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，gzip 压缩内核，`load/entry=0x80200000`，CRC32/SHA-256 校验，内嵌官方 DTB；约 223 KiB |
 | `boot-ncm.sd` / `boot-rndis.sd` | 按 `-Dduo-usb-net` 命名的同一 FIT 副本，便于同时保存两种 USB 网络模式 |
 | `Image` | RISC-V Linux 风格平铺镜像（0x80200000 处 64 字节头 + 内核 + 内嵌 4 MiB 根文件系统 + 补零 BSS，约 8.9 MB），供手动 `booti` |
 | `boot.scr` | U-Boot 脚本（`load Image; booti 0x80200000 ${fdtcontroladdr}`），供旧版 U-Boot 或手动启动 |
@@ -113,7 +115,7 @@ zig build ssh-host-test              # 原生主机 SSH 协议测试服务，监
 1. 准备 microSD 卡（> 1 GB），烧录官方 Duo 256M **RISC-V** 镜像（`milkv-duo256m-musl-riscv64-sd_v2.0.1.img` 或更新版本；不要短接 pin 35 Boot-Switch，保持 RISC-V 核启动，串口首行日志以 `C.` 开头）。
 2. 在电脑上挂载 SD 卡第一个 FAT 分区，**备份**原有 `boot.sd` 和 `fip.bin`。
 3. 用 `zig-out/duo/boot.sd` 覆盖 FAT 分区中的 `boot.sd`（保留 `fip.bin` 不变）。
-4. 插入 SD 卡、连接 USB-C（供电/数据）与可选串口，上电。U-Boot 的 `sdboot` 会自动加载我们的 `boot.sd`，串口应出现内核日志、`sshd: listening on port 22 (user root, password milkv)` 和 `init: starting sh`。
+4. 插入 SD 卡、连接 USB-C（供电/数据）与可选串口，上电。U-Boot 的 `sdboot` 会自动加载我们的 `boot.sd`，串口应出现内核日志、`sshd: listening on port 22 (user root, password auth)` 和 `init: starting sh`。
 5. USB 网络：官方 V1.1.2+ 使用 CDC-NCM + DHCP，本系统默认相同。Linux/macOS/Windows 10+ 免驱；主机应自动获得 `192.168.42.x` 地址，然后：
 
 ```bash
@@ -235,11 +237,12 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
   - 加密：`aes128-ctr`
   - MAC：`hmac-sha2-256`
   - 压缩：`none`
-  - 认证：`password`，用户 `root`，默认密码 `milkv`（与官方 Milk-V 镜像一致）
+  - 认证：`password`，用户 `root`，默认密码 `milkv`（与官方 Milk-V 镜像一致）；密码与用户名使用常量时间比较，单连接失败 6 次后发送 `SSH_MSG_DISCONNECT` 并关闭连接
 - 支持：
   - `ssh root@host 'command'`（`exec`，通过 `sh -c` 执行）
   - 交互式 `ssh root@host`（`pty-req` + `shell`，简单行编辑/回显；`exit` 或 Ctrl-D 退出）
   - 通道窗口流控、顺序重连（每次连接 `reset()` 清除状态）
+- 强化：`sshd` 以 Zig `ReleaseSafe` 编译（保留数组/切片边界检查，并剥离调试符号）；密码与 MAC 校验使用常量时间比较；单连接最多 6 次认证失败后断开。
 - 限制：`sshd` 单连接串行（空闲会话会阻塞后续连接）；无 `scp/sftp`/端口转发/X11/agent；不支持 rekey；pty 仅支持可见 ASCII、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin；主机密钥固定公开。
 - 修改默认密码：`user/sshd.zig` 的 `sshd_password`；修改主机密钥：`user/sshlib.zig` 的 `HOST_KEY_SEED`。
 
@@ -248,6 +251,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 ## 6. 架构与目录
 
 ```
+SECURITY.md               威胁模型、安全边界与漏洞报告
 build.zig                 统一构建：mkfs / 用户程序 / fs.img / 内核 / FIT boot.sd / 测试
 kernel/
   start.zig               M-mode 与 S-mode 入口、SBI 定时器封装
@@ -312,12 +316,12 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 在开发环境（Zig `0.17.0-dev.1099`、QEMU 8.2.2、OpenSBI generic `fw_dynamic.bin`、OpenSSH 9.6p1、Linux aarch64 主机）上运行过：
 
-- `tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过，覆盖 SSH exec / pty / 连续连接 / 常用命令 / shell 内建
+- `tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过，覆盖 SSH exec / pty / 连续连接 / 常用命令 / shell 内建 / 错误密码拒绝（单连接 6 次失败触发 `SSH_MSG_DISCONNECT`）与失败后正常重连
 - `PLATFORM=qemu-sbi tools/test-qemu.sh`、`PLATFORM=qemu-ramdisk tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过
 - xv6 `usertests`（ReleaseSafe，完整运行含慢速测试）：**ALL TESTS PASSED**
 - `zig test kernel/net/rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/dhcp.zig`：全部通过
-- `zig build ssh-host-test` + OpenSSH 客户端：通过
-- `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：生成 `boot.sd`（约 190 KB FIT）与 `Image`（约 8.9 MB）；已用 U-Boot `dumpimage -l` 验证 FIT 结构、默认配置名、内核/DTB 哈希，解包内核与 `Image`、解包 DTB 与 `tools/duo256m.dtb` 完全一致
+- `zig build ssh-host-test` + OpenSSH 客户端：通过（含错误密码限制与失败后重连）
+- `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：生成 `boot.sd`（约 223 KiB FIT，内嵌 gzip 内核约 202 KiB）与 `Image`（约 8.9 MB）；已用 U-Boot `dumpimage -l` 验证 FIT 结构、默认配置名、内核/DTB 哈希，解包内核与 `Image`、解包 DTB 与 `tools/duo256m.dtb` 完全一致
 - `duo256` NCM 默认构建与 `-Dduo-usb-net=rndis` 构建均编译通过
 - DHCP：单元测试通过；QEMU slirp `hostfwd udp` 调试日志确认内核收到 300 字节 DISCOVER 并生成 300 字节 OFFER（slirp 不回传广播回复，真实主机链路待硬件验证）
 - Duo 256M 实机：尚未验证（见 2.5 与 `docs/OFFICIAL_COMPLIANCE.md`）
@@ -326,10 +330,10 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 ## 8. 限制与安全
 
-- **仅演示用途**：固定 SSH 主机密钥、公开默认密码 `milkv`、无审计日志、无权限隔离强化、无 ASLR/栈保护。
+- **仅演示用途**：固定 SSH 主机密钥、公开默认密码 `milkv`、无审计日志、无权限隔离强化、无 ASLR/栈保护。`sshd` 虽以 `ReleaseSafe` 编译并带边界检查、常量时间比较与 6 次认证失败断开，但不能替代可信网络边界；详见 [SECURITY.md](SECURITY.md)。
 - **无硬件 RNG**：SSH 临时 X25519 密钥由时间（`uptime`）、pid、计数器等经 SHA-256 混合得到，不是密码学安全熵源。
 - **单连接 sshd**：适用于个人调试，不适合多用户/生产。
-- **Duo 内存文件系统**：根文件系统位于 RAM，重启后修改丢失；`ramdisk` 约 4 MiB BSS + 4 MiB rodata（内核 Image 约 8.9 MB，FIT gzip 后约 170 KB）。
+- **Duo 内存文件系统**：根文件系统位于 RAM，重启后修改丢失；`ramdisk` 约 4 MiB BSS + 4 MiB rodata（内核 Image 约 8.9 MB，FIT 内核 gzip 后约 202 KiB，`boot.sd` 约 223 KiB）。
 - **网络子集**：无 DHCP 客户端、无路由、无 IP 分片/乱序重组、无 UDP socket API（UDP 仅用于内核 DHCP 服务器）；TCP 为服务端子集，无拥塞控制。
 - **QEMU slirp `hostfwd`**：极快速连续重连（毫秒级）可能短暂不复用转发端口，测试脚本用 0.5 s 间隔规避。
 - **官方差异**：本系统不运行官方 Linux rootfs/内核，仅替换 `boot.sd` 并复用官方 FSBL/OpenSBI/U-Boot；详见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。

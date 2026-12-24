@@ -1,9 +1,9 @@
 //! vela SSH server user program.
 //!
 //! Speaks SSH-2 over the kernel's TCP stack, authenticates `root` with the
-//! password `milkv` (the official Milk-V default; see sshd_password), and attaches channel data to a shell
-//! process.  The protocol implementation lives in sshlib.zig and is shared
-//! with the native host test harness.
+//! password `milkv` (the official Milk-V default; see sshd_password), and
+//! attaches channel data to a shell process.  The protocol implementation
+//! lives in sshlib.zig and is shared with the native host test harness.
 
 const std = @import("std");
 const sshlib = @import("sshlib.zig");
@@ -336,7 +336,7 @@ pub export fn main(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
         Xv6Sys.log("sshd: listen() failed", .{});
         sysExit(1);
     }
-    Xv6Sys.log("sshd: listening on port 22 (user root, password milkv)", .{});
+    Xv6Sys.log("sshd: listening on port 22 (user root, password auth)", .{});
 
     while (true) {
         const conn = sysAccept(@intCast(listener));

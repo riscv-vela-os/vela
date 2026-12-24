@@ -63,6 +63,10 @@ const msg_channel_failure = 100;
 const max_payload = 16384;
 const pkt_buf_size = max_payload + 512;
 const our_channel_window: u32 = 256 * 1024;
+/// Maximum failed authentication requests per connection before the server
+/// sends SSH_MSG_DISCONNECT and closes the session.  Bounds online password
+/// guessing on a single TCP connection.
+const max_auth_attempts: u8 = 6;
 
 pub const Error = error{
     Eof,
@@ -312,6 +316,7 @@ pub fn Server(comptime Sys: type) type {
 
         // Auth / channel state.
         authed: bool = false,
+        auth_failures: u8 = 0,
         channel_open: bool = false,
         channel_closing: bool = false,
         remote_chan: u32 = 0,
@@ -669,6 +674,25 @@ pub fn Server(comptime Sys: type) type {
             try self.sendPacket(b.slice());
         }
 
+        fn sendDisconnect(self: *Self, reason: u32, description: []const u8) !void {
+            var buf: [160]u8 = undefined;
+            var b = Builder.init(&buf);
+            try b.putByte(msg_disconnect);
+            try b.putU32(reason);
+            try b.putString(description);
+            try b.putString("");
+            try self.sendPacket(b.slice());
+        }
+
+        fn rejectAuth(self: *Self) !void {
+            self.auth_failures +|= 1;
+            if (self.auth_failures >= max_auth_attempts) {
+                try self.sendDisconnect(14, "too many authentication failures");
+                return Error.AuthFailed;
+            }
+            try self.sendAuthFailure();
+        }
+
         fn handleUserauth(self: *Self, payload: []const u8) !void {
             var r = Reader.init(payload);
             _ = try r.getByte();
@@ -677,21 +701,24 @@ pub fn Server(comptime Sys: type) type {
             const method = try r.getString();
 
             if (!std.mem.eql(u8, service, "ssh-connection")) {
-                try self.sendAuthFailure();
+                try self.rejectAuth();
                 return;
             }
             if (std.mem.eql(u8, method, "password")) {
                 _ = try r.getBool(); // FALSE = not changing password
                 const pass = try r.getString();
-                if (std.mem.eql(u8, user, "root") and timingSafeEql(pass, self.password)) {
+                const user_ok = timingSafeEql(user, "root");
+                const pass_ok = timingSafeEql(pass, self.password);
+                if (user_ok and pass_ok) {
                     var ok = [_]u8{msg_userauth_success};
                     try self.sendPacket(&ok);
                     self.authed = true;
+                    self.auth_failures = 0;
                     return;
                 }
             }
             // "none", "publickey", wrong password, unknown user: ask for password.
-            try self.sendAuthFailure();
+            try self.rejectAuth();
         }
 
         fn sendChannelOpenFailure(self: *Self, recipient: u32) !void {
@@ -1058,6 +1085,7 @@ pub fn Server(comptime Sys: type) type {
             self.recv_enc = false;
             self.random_counter = 0;
             self.authed = false;
+            self.auth_failures = 0;
             self.channel_open = false;
             self.channel_closing = false;
             self.remote_chan = 0;

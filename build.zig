@@ -316,11 +316,15 @@ pub fn build(b: *std.Build) void {
         const sshd_module = b.createModule(.{
             .root_source_file = b.path("user/sshd.zig"),
             .target = rv64,
-            .optimize = .ReleaseSmall,
+            .optimize = .ReleaseSafe,
+            .strip = true,
             .code_model = .medium,
             .omit_frame_pointer = true,
             .red_zone = false,
             .stack_check = false,
+            // Network-facing parser: keep Zig runtime safety checks
+            // (ReleaseSafe).  Stack canaries need libc and are not available
+            // in this freestanding user program.
             .stack_protector = false,
         });
         const sshd = b.addExecutable(.{

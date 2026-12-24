@@ -72,7 +72,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - `[etext, phy_stop)`：RW，`phy_stop=0x88000000`（128 MiB，Duo 256M 只用低 128 MiB，避开高地址 U-Boot/FDT/保留区）；
   - MMIO 设备页单独映射；
   - trampoline 页映射在最高虚拟地址，用户 trapframe 在其下方；每进程内核栈 4 页 + 1 页 guard（`kernel_stack_pages=4`），启动栈 16 KiB/CPU。
-- 每进程用户栈默认 2 页（`include/param.h USERSTACK=2`，`kernel/param.zig user_stack=2`）：4 页会破坏 xv6 `usertests bigargtest`（该测试依赖 31×400 字节参数放不进用户栈而 exec 失败）；1 页则不足以运行 Zig `sshd` 的加密/控制路径。
+- 每进程用户栈默认 3 页（`include/param.h USERSTACK=3`，`kernel/param.zig user_stack=3`）：Zig `ReleaseSafe` 编译的 `sshd` 在 Ed25519 签名栈帧下实测峰值约 8.5 KB（2 页 8 KB 会踩入 guard page）；4 页则会让 xv6 `usertests bigargtest` 失败（该测试依赖 31×400 字节参数放不进用户栈而 exec 失败）；3 页（12 KB）同时满足两者。
 
 ## 3. 进程、陷阱与定时轮询
 
@@ -177,17 +177,17 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - 交换哈希 `H = SHA256(string(V_C)||string(V_S)||string(I_C)||string(I_S)||string(K_S)||string(Q_C)||string(Q_S)||mpint(K))`，其中 X25519 共享密钥按大端无符号整数编码为 SSH mpint（必要时前导 0）；
   - 密钥派生 `KDF(letter) = SHA256(mpint(K)||H||letter||session_id)`，A/B 为方向 IV，C/D 为 AES-128 密钥，E/F 为 HMAC-SHA-256 密钥；
   - 记录层：`packet_length(4)||padding_len(1)||payload||padding`，padding 至少 4 字节并补齐到 8（未加密）/16（AES-CTR）字节；加密阶段 MAC = HMAC-SHA256(mac_key, seq_be32 || 明文包)，先加密明文包再附 MAC；序列号在 NEWKEYS 后继续递增（不实现 strict-kex/rekey）；
-  - 认证：仅 `root` + `password`（默认 `milkv`，与官方 Milk-V 镜像一致），`none`/`publickey` 等返回失败并列出 `password`；
+  - 认证：仅 `root` + `password`（默认 `milkv`，与官方 Milk-V 镜像一致），用户名/密码与 MAC 校验使用常量时间比较，单连接认证失败 6 次后发送 `SSH_MSG_DISCONNECT` 并断开，`none`/`publickey` 等返回失败并列出 `password`；
   - 会话：`pty-req`（记录 pty 标志并回成功）、`env`、`shell`、`exec`、`window-change`；`CHANNEL_OPEN session` 确认窗口 256 KiB、最大包 16384；客户端数据通过 `ptyInput` 行规程（可打印 ASCII 回显、回车/换行发送整行、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin）或直接写入 shell stdin 管道；shell stdout 读取后按对端窗口/最大包切分为 `CHANNEL_DATA`；shell 退出（管道 EOF）后依次发送 `CHANNEL_EOF`、`exit-status` 请求（状态 0）和 `CHANNEL_CLOSE`。
-- xv6 侧进程模型：`init` 派生 `sshd` 和 `sh`；`sshd` 主循环 `accept` 后**单进程顺序**运行 `server.run`，返回后 `close(conn)` 并 `wait(0)` 回收 shell 子进程，再回到 `accept`；每次 `run` 开头调用 `reset()` 清除所有连接级状态，支持连续多次连接。`sshd` 二进制约 87 KB，复用同一 `server` BSS 对象（约 60 KB），栈需求约 4–8 KB（2 页用户栈）。
-- 安全边界：固定演示主机密钥、固定密码、无熵源、无速率限制；见 README。
+- xv6 侧进程模型：`init` 派生 `sshd` 和 `sh`；`sshd` 主循环 `accept` 后**单进程顺序**运行 `server.run`，返回后 `close(conn)` 并 `wait(0)` 回收 shell 子进程，再回到 `accept`；每次 `run` 开头调用 `reset()` 清除所有连接级状态，支持连续多次连接。`sshd` 以 `ReleaseSafe` 编译（保留运行时边界检查，约 145 KB，BSS 约 67 KB），复用同一 `server` BSS 对象；Ed25519 签名期间栈峰值约 8.5 KB，需 3 页用户栈。
+- 安全边界：已启用常量时间密码/MAC 比较与每连接认证失败 6 次断开，但仍是固定演示主机密钥、固定公开密码、无密码学安全熵源、无 rekey/审计；见 `SECURITY.md`。
 
 ## 8. 构建系统与产物追踪
 
 `build.zig` 全部用一个 Zig 构建图完成：
 
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
-- 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSmall` 编译 Zig 模块并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
+- 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSafe` 编译 Zig 模块（启用安全检查并 strip 调试符号）并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
 - 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像。
 - `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`... fit Image tools/duo256m.dtb boot.sd` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`）；`... bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本；全部安装到 `zig-out/duo/`。
 - `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块。
@@ -196,6 +196,6 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 
 1. `zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig`：RNDIS 控制消息、OID 查询/设置、帧封装/解封装；NCM NTB16 封装/解析（含 Linux 主机风格的 NDP 后置/多 datagram 布局）；DHCP DISCOVER→OFFER→REQUEST→ACK。
 2. `zig build ssh-host-test` + 系统 `ssh`：在主机上验证 KEX、签名、加密、认证、exec/pty/窗口/关闭逻辑。
-3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe），覆盖 exec、pty、连续连接、`ps/free/df/uname/uptime/top`、shell 内建与 cwd 提示符。
-4. xv6 `usertests`：回归进程/内存/文件系统/管道语义；注意 `USERSTACK=2` 是为同时满足 `bigargtest` 与 `sshd`。
+3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe），覆盖 exec、pty、连续连接、`ps/free/df/uname/uptime/top`、shell 内建与 cwd 提示符，以及错误密码拒绝（6 次失败断开）与失败后重连。
+4. xv6 `usertests`：回归进程/内存/文件系统/管道语义；`USERSTACK=3` 是为同时满足 `bigargtest` 与 `ReleaseSafe` 编译的 `sshd`。
 5. Duo 硬件：按 `docs/DUO256.md` 的清单验证。

@@ -1,0 +1,4 @@
+# Keep binary assets out of text diffs.
+*.dtb binary
+*.gif binary
+*.png binary
