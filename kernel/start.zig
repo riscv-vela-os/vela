@@ -112,9 +112,14 @@ fn timerInitM() void {
 /// board description is compiled in, which keeps the S-mode boot path tiny and
 /// deterministic.
 export fn startS(hartid: u64, dtb: u64) callconv(.c) noreturn {
+    _ = hartid;
     _ = dtb;
 
-    riscv.tp.write(hartid);
+    // S-mode builds are single-hart (the Duo's Linux-capable C906 and QEMU
+    // runs with -smp 1).  Always identify as CPU 0 so boot does not depend on
+    // which hart number the firmware happened to pass in a0; timer/SBI calls
+    // are made by the hart that is actually executing this code.
+    riscv.tp.write(0);
     riscv.satp.write(0);
 
     // Only supervisor timer interrupts are needed before the scheduler starts.
