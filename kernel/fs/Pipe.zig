@@ -100,6 +100,24 @@ pub fn write(self: *Self, virt_addr: u64, len: u32) !u32 {
     return i;
 }
 
+/// Readiness for poll().  `writable` selects the write end.
+pub fn pollReady(self: *Self, writable: bool) u16 {
+    self.lock.acquire();
+    defer self.lock.release();
+
+    const pollin: u16 = 0x0001;
+    const pollerr: u16 = 0x0008;
+    const pollhup: u16 = 0x0010;
+
+    if (writable) {
+        if (!self.read_open) return pollerr | pollhup;
+        return 0;
+    }
+    if (self.n_read != self.n_write) return pollin;
+    if (!self.write_open) return pollin | pollhup;
+    return 0;
+}
+
 pub fn read(self: *Self, virt_addr: u64, len: u32) !u32 {
     const proc = Process.current() catch unreachable;
 

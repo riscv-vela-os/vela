@@ -4,8 +4,9 @@ const builtin = std.builtin;
 const console = @import("console.zig");
 const diag = @import("diag.zig");
 const plic = @import("driver/plic.zig");
-const virtio_disk = @import("driver/virtio_disk.zig");
+const disk = @import("driver/disk.zig");
 const fs = @import("fs/fs.zig");
+const net = @import("net/net.zig");
 const kmem = @import("memory/kmem.zig");
 const vm = @import("memory/vm.zig");
 const Cpu = @import("process/Cpu.zig");
@@ -34,7 +35,8 @@ pub fn main() callconv(.c) void {
         fs.Buffer.init();
         fs.Inode.init();
         fs.File.init();
-        virtio_disk.init();
+        disk.init();
+        net.init();
         Process.userInit();
 
         log.info("Hardware thread {d} started", .{cpu_id});

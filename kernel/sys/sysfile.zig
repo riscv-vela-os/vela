@@ -34,7 +34,7 @@ const Error = error{
     ArgcOverflow,
 };
 
-fn reserveFileDescriptor(file: *fs.File) !usize {
+pub fn reserveFileDescriptor(file: *fs.File) !usize {
     const proc = try Process.current();
 
     for (&proc.opened_files, 0..) |*opened_file, fd| {

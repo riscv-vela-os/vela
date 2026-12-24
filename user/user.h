@@ -24,6 +24,16 @@ int getpid(void);
 char *sbrk(int);
 int sleep(int);
 int uptime(void);
+int socket(int, int, int);
+int bind(int, unsigned short);
+int listen(int, int);
+int accept(int);
+struct pollfd {
+  int fd;
+  unsigned short events;
+  unsigned short revents;
+};
+int poll(struct pollfd *, int, int);
 
 // ulib.c
 int stat(const char *, struct stat *);

@@ -6,10 +6,23 @@
 #include "include/types.h"
 #include "user/user.h"
 
-char *argv[] = {"sh", 0};
+char *sh_argv[] = {"sh", 0};
+char *sshd_argv[] = {"sshd", 0};
+
+static int start_sshd(void) {
+  int pid = fork();
+  if (pid == 0) {
+    exec("sshd", sshd_argv);
+    printf("init: exec sshd failed\n");
+    exit(1);
+  }
+  if (pid < 0)
+    printf("init: fork sshd failed\n");
+  return pid;
+}
 
 int main(void) {
-  int pid, wpid;
+  int pid, wpid, sshd_pid;
 
   if (open("console", O_RDWR) < 0) {
     mknod("console", CONSOLE, 0);
@@ -17,6 +30,8 @@ int main(void) {
   }
   dup(0); // stdout
   dup(0); // stderr
+
+  sshd_pid = start_sshd();
 
   for (;;) {
     printf("init: starting sh\n");
@@ -26,23 +41,24 @@ int main(void) {
       exit(1);
     }
     if (pid == 0) {
-      exec("sh", argv);
+      exec("sh", sh_argv);
       printf("init: exec sh failed\n");
       exit(1);
     }
 
     for (;;) {
-      // this call to wait() returns if the shell exits,
-      // or if a parentless process exits.
+      // wait() returns when any child exits.  Restart the interactive shell
+      // when it exits; restart sshd if it ever dies; silently reap orphaned
+      // grandchildren that were re-parented to init.
       wpid = wait((int *)0);
       if (wpid == pid) {
-        // the shell exited; restart it.
-        break;
+        break; // shell exited; restart it
+      } else if (wpid == sshd_pid) {
+        printf("init: restarting sshd\n");
+        sshd_pid = start_sshd();
       } else if (wpid < 0) {
-        printf("init: wait returned an error\n");
-        exit(1);
-      } else {
-        // it was a parentless process; do nothing.
+        // No children at all (should not happen while sh runs): restart loop.
+        break;
       }
     }
   }

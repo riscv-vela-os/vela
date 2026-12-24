@@ -1,0 +1,1076 @@
+//! SG2002 / Milk-V Duo 256M USB device controller (Synopsys DWC2) running a
+//! CDC-ACM + RNDIS Ethernet gadget in FIFO (slave) mode.
+//!
+//! The driver is polled from the 10 ms timer tick: no USB interrupts or DMA
+//! are used.  It exposes the same tiny interface as virtio-net:
+//!   init(), poll(callback), tx(ethernet_frame), getMac()
+//!
+//! Status: implemented against the DWC2 4.20a register model and the Linux
+//! g_ether/f_rndis descriptors.  It has not been exercised on physical Duo
+//! 256M hardware in this repository's CI; see docs/DUO256.md.
+
+const std = @import("std");
+
+const memlayout = @import("../memlayout.zig");
+const platform = @import("../platform.zig");
+const rndis = @import("../net/rndis.zig");
+
+const log = std.log.scoped(.dwc2);
+
+const base = memlayout.dwc2;
+
+// ---------------------------------------------------------------------------
+// DWC2 register offsets
+// ---------------------------------------------------------------------------
+
+const GOTGCTL = 0x000;
+const GOTGINT = 0x004;
+const GAHBCFG = 0x008;
+const GUSBCFG = 0x00C;
+const GRSTCTL = 0x010;
+const GINTSTS = 0x014;
+const GINTMSK = 0x018;
+const GRXSTSP = 0x020;
+const GRXFSIZ = 0x024;
+const GNPTXFSIZ = 0x028;
+const GNPTXSTS = 0x02C;
+const GHWCFG2 = 0x048;
+const GHWCFG3 = 0x04C;
+const GHWCFG4 = 0x050;
+const GDFIFOCFG = 0x05C;
+const GSNPSID = 0x040;
+
+const DCFG = 0x800;
+const DCTL = 0x804;
+const DSTS = 0x808;
+const DIEPMSK = 0x810;
+const DOEPMSK = 0x814;
+const DAINT = 0x818;
+const DAINTMSK = 0x81C;
+
+fn DIEPCTL(n: u32) u32 {
+    return 0x900 + n * 0x20;
+}
+fn DIEPINT(n: u32) u32 {
+    return 0x908 + n * 0x20;
+}
+fn DIEPTSIZ(n: u32) u32 {
+    return 0x910 + n * 0x20;
+}
+fn DTXFSTS(n: u32) u32 {
+    return 0x918 + n * 0x20;
+}
+fn DOEPCTL(n: u32) u32 {
+    return 0xB00 + n * 0x20;
+}
+fn DOEPINT(n: u32) u32 {
+    return 0xB08 + n * 0x20;
+}
+fn DOEPTSIZ(n: u32) u32 {
+    return 0xB10 + n * 0x20;
+}
+fn DPTXFSIZN(n: u32) u32 {
+    return 0x104 + (n - 1) * 4;
+}
+fn FIFO(n: u32) u32 {
+    return 0x1000 + n * 0x1000;
+}
+
+// GUSBCFG
+const GUSBCFG_PHYIF16: u32 = 1 << 3;
+const GUSBCFG_ULPI_UTMI_SEL: u32 = 1 << 4;
+const GUSBCFG_FORCEHOSTMODE: u32 = 1 << 29;
+const GUSBCFG_FORCEDEVMODE: u32 = 1 << 30;
+const GUSBCFG_TOUTCAL_MASK: u32 = 0x7;
+
+// GRSTCTL
+const GRSTCTL_AHBIDLE: u32 = 1 << 31;
+const GRSTCTL_TXFFLSH: u32 = 1 << 5;
+const GRSTCTL_RXFFLSH: u32 = 1 << 4;
+const GRSTCTL_CSFTRST: u32 = 1 << 0;
+fn GRSTCTL_TXFNUM(x: u32) u32 {
+    return (x & 0x1f) << 6;
+}
+
+// GINTSTS bits
+const GINTSTS_RXFLVL: u32 = 1 << 4;
+const GINTSTS_USBRST: u32 = 1 << 12;
+const GINTSTS_ENUMDONE: u32 = 1 << 13;
+const GINTSTS_USBSUSP: u32 = 1 << 11;
+const GINTSTS_WKUPINT: u32 = 1 << 31;
+const GINTSTS_ERLYSUSP: u32 = 1 << 10;
+const GINTSTS_CONIDSTSCHNG: u32 = 1 << 28;
+
+// GRXSTSP packet status values
+const PKTSTS_OUTNAK: u32 = 1;
+const PKTSTS_OUTRX: u32 = 2;
+const PKTSTS_OUTDONE: u32 = 3;
+const PKTSTS_SETUPDONE: u32 = 4;
+const PKTSTS_SETUPRX: u32 = 6;
+
+// DCFG
+const DCFG_DEVADDR_MASK: u32 = 0x7f << 4;
+const DCFG_DEVSPD_MASK: u32 = 0x3;
+const DCFG_DEVSPD_HS: u32 = 0;
+const DCFG_DEVSPD_FS: u32 = 1;
+const DCFG_EPMISCNT_1: u32 = 1 << 18;
+
+// DCTL
+const DCTL_SFTDISCON: u32 = 1 << 1;
+const DCTL_PWRONPRGDONE: u32 = 1 << 11;
+const DCTL_CGOUTNAK: u32 = 1 << 10;
+const DCTL_CGNPINNAK: u32 = 1 << 8;
+
+// DSTS
+const DSTS_ENUMSPD_MASK: u32 = 0x3 << 1;
+const DSTS_ENUMSPD_HS: u32 = 0;
+
+// endpoint control
+const DXEPCTL_EPENA: u32 = 1 << 31;
+const DXEPCTL_EPDIS: u32 = 1 << 30;
+const DXEPCTL_SNAK: u32 = 1 << 27;
+const DXEPCTL_CNAK: u32 = 1 << 26;
+const DXEPCTL_STALL: u32 = 1 << 21;
+const DXEPCTL_EPTYPE_BULK: u32 = 2 << 18;
+const DXEPCTL_EPTYPE_INTERRUPT: u32 = 3 << 18;
+const DXEPCTL_USBACTEP: u32 = 1 << 15;
+fn DXEPCTL_TXFNUM(x: u32) u32 {
+    return (x & 0xf) << 22;
+}
+fn DXEPCTL_MPS(x: u32) u32 {
+    return x & 0x7ff;
+}
+// EP0 max packet size encoding is different: 0 means 64 bytes.
+const D0EPCTL_MPS_64: u32 = 0;
+
+// endpoint interrupts
+const DXEPINT_XFERCOMPL: u32 = 1 << 0;
+const DXEPINT_EPDISBLD: u32 = 1 << 1;
+const DXEPINT_AHBERR: u32 = 1 << 2;
+const DXEPINT_STSPHSERCVD: u32 = 1 << 5;
+const DXEPINT_SETUP: u32 = 1 << 3;
+
+// endpoint transfer size
+fn DXEPTSIZ_MC(x: u32) u32 {
+    return (x & 0x3) << 29;
+}
+fn DXEPTSIZ_PKTCNT(x: u32) u32 {
+    return (x & 0x3ff) << 19;
+}
+fn DXEPTSIZ_XFERSIZE(x: u32) u32 {
+    return x & 0x7ffff;
+}
+
+// ---------------------------------------------------------------------------
+// FIFO layout (in 32-bit words)
+// ---------------------------------------------------------------------------
+
+const rx_fifo_words: u32 = 1024; // 4 KiB shared receive FIFO
+const np_tx_words: u32 = 64; // EP0 IN non-periodic TX FIFO
+const ep1_tx_words: u32 = 32; // EP1 IN notify (unused, keeps the host happy)
+const ep2_tx_words: u32 = 256; // EP2 IN bulk (1 KiB)
+
+const np_tx_start: u32 = rx_fifo_words;
+const ep1_tx_start: u32 = np_tx_start + np_tx_words;
+const ep2_tx_start: u32 = ep1_tx_start + ep1_tx_words;
+const fifo_end: u32 = ep2_tx_start + ep2_tx_words;
+
+// ---------------------------------------------------------------------------
+// Driver state
+// ---------------------------------------------------------------------------
+
+const max_bulk_out = rndis.max_transfer_size;
+const ep0_max_packet = 64;
+const tx_slots = 4;
+
+const TxSlot = struct {
+    data: [rndis.max_rndis_packet]u8 = undefined,
+    len: usize = 0,
+};
+
+// EP0 control state machine
+const Ep0State = enum {
+    setup_wait,
+    data_in,
+    data_out,
+    status_in,
+    status_out,
+};
+
+var present: bool = false;
+var is_high_speed: bool = true;
+var bulk_mps: u32 = 64;
+var configured: bool = false;
+var pending_config: u32 = 0;
+var config_change_pending: bool = false;
+
+var ep0_state: Ep0State = .setup_wait;
+var setup_buf: [8]u8 = undefined;
+var ctrl_buf: [4096]u8 = undefined;
+var ctrl_len: usize = 0;
+var ctrl_pos: usize = 0;
+var ctrl_out_expected: usize = 0;
+var ctrl_dir_in: bool = false;
+var ctrl_is_rndis: bool = false;
+var ctrl_is_class: bool = false;
+var ctrl_request: u8 = 0;
+var ep0_data_in_started: bool = false;
+
+var rndis_resp: [rndis.max_control_response]u8 = undefined;
+var rndis_resp_len: usize = 0;
+var rndis_resp_ready: bool = false;
+
+// Bulk OUT (host -> device)
+var bulk_out_buf: [max_bulk_out]u8 = undefined;
+var bulk_out_len: usize = 0;
+
+// Bulk IN (device -> host)
+var txq: [tx_slots]TxSlot = undefined;
+var tx_head: usize = 0;
+var tx_tail: usize = 0;
+var tx_count: usize = 0;
+var tx_active: bool = false;
+var tx_cur_len: usize = 0;
+var tx_cur_written: usize = 0;
+
+// Configuration descriptor scratch buffer (built for the current speed).
+var desc_buf: [128]u8 = undefined;
+
+// ---------------------------------------------------------------------------
+// Low level register access
+// ---------------------------------------------------------------------------
+
+inline fn rd(off: u32) u32 {
+    return @as(*volatile u32, @ptrFromInt(base + off)).*;
+}
+inline fn wr(off: u32, value: u32) void {
+    @as(*volatile u32, @ptrFromInt(base + off)).* = value;
+}
+inline fn rdPhys(addr: u64) u32 {
+    return @as(*volatile u32, @ptrFromInt(addr)).*;
+}
+inline fn wrPhys(addr: u64, value: u32) void {
+    @as(*volatile u32, @ptrFromInt(addr)).* = value;
+}
+
+fn delay(loops: u32) void {
+    var i: u32 = 0;
+    while (i < loops) : (i += 1) {
+        asm volatile ("nop");
+    }
+}
+
+fn waitRegClear(off: u32, mask: u32, max_iters: u32) bool {
+    var i: u32 = 0;
+    while (i < max_iters) : (i += 1) {
+        if (rd(off) & mask == 0) return true;
+    }
+    return false;
+}
+fn waitRegSet(off: u32, mask: u32, max_iters: u32) bool {
+    var i: u32 = 0;
+    while (i < max_iters) : (i += 1) {
+        if (rd(off) & mask != 0) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// FIFO helpers
+// ---------------------------------------------------------------------------
+
+fn writeFifoWords(fifo: u32, data: []const u8) void {
+    var i: usize = 0;
+    while (i < data.len) : (i += 4) {
+        var word: u32 = 0;
+        const n = @min(@as(usize, 4), data.len - i);
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            word |= @as(u32, data[i + k]) << @intCast(8 * k);
+        }
+        wr(FIFO(fifo), word);
+    }
+}
+
+fn readFifoWords(fifo: u32, dst: []u8) void {
+    var i: usize = 0;
+    var wi: usize = 0;
+    while (i < dst.len) : (i += 4) {
+        const word = rd(FIFO(fifo));
+        const n = @min(@as(usize, 4), dst.len - i);
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            dst[i + k] = @truncate(word >> @intCast(8 * k));
+        }
+        wi += 1;
+    }
+}
+
+fn flushFifos() void {
+    // Flush RX FIFO and all TX FIFOs (TXFNUM 0x10 = all).
+    wr(GRSTCTL, GRSTCTL_TXFNUM(0x10) | GRSTCTL_TXFFLSH | GRSTCTL_RXFFLSH);
+    _ = waitRegClear(GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_RXFFLSH, 200000);
+}
+
+// ---------------------------------------------------------------------------
+// PHY / clocks / resets
+// ---------------------------------------------------------------------------
+
+fn phyClockResetInit() void {
+    // Clocks: AXI4_USB (bit 28), APB_USB (29), USB_125M (30), USB_33K (31)
+    // in CLK_EN_1 (0x03002004); USB_12M in CLK_EN_2 (0x03002008) bit 0.
+    const clk_base = platform.clk_base;
+    const rst_base = platform.rst_base;
+
+    wrPhys(clk_base + 0x04, rdPhys(clk_base + 0x04) | (0xF << 28));
+    wrPhys(clk_base + 0x08, rdPhys(clk_base + 0x08) | 0x1);
+    // Select the FPLL bypass parent for the 125 MHz and 12 MHz USB clocks
+    // (CLK_BYP_0 bits 17 and 18), matching the 125 MHz/12 MHz PHY clocks.
+    wrPhys(clk_base + 0x30, rdPhys(clk_base + 0x30) | (0x3 << 17));
+    delay(10000);
+
+    // Reset controller: bit id -> bank id/32, bit id%32; 1 = assert reset.
+    // RST_USB = 11 (bank 0), RST_COMBO_PHY0 = 58 (bank 1 bit 26).
+    const usb_rst_addr = rst_base;
+    const phy_rst_addr = rst_base + 4;
+    wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) | (1 << 11));
+    wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) | (1 << 26));
+    delay(20000);
+    wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) & ~@as(u32, 1 << 11));
+    wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) & ~@as(u32, 1 << 26));
+    delay(20000);
+
+    // Top syscon USB PHY control (offset 0x48):
+    //   bit1 = VBUS_POWER (clear for device mode)
+    //   bit6 = ID_OVERWRITE_EN
+    //   bit7 = ID_OVERWRITE_MODE (1 = device)
+    const phy_addr = memlayout.usbphy_syscon + memlayout.usbphy_offset;
+    var phy = rdPhys(phy_addr);
+    phy &= ~@as(u32, 1 << 1);
+    phy |= (1 << 6) | (1 << 7);
+    wrPhys(phy_addr, phy);
+    delay(20000);
+}
+
+// ---------------------------------------------------------------------------
+// USB descriptors
+// ---------------------------------------------------------------------------
+
+const device_descriptor = [18]u8{
+    18, 0x01, // bLength, DEVICE
+    0x00, 0x02, // bcdUSB 2.00
+    0xEF, 0x02, 0x01, // IAD composite device
+    64, // bMaxPacketSize0
+    0x25, 0x05, // idVendor 0x0525
+    0xA2, 0xA4, // idProduct 0xA4A2 (Linux g_ether RNDIS)
+    0x00, 0x01, // bcdDevice 1.00
+    1, 2, 3, // iManufacturer, iProduct, iSerial
+    1, // bNumConfigurations
+};
+
+const qualifier_descriptor = [10]u8{
+    10, 0x06, // bLength, DEVICE_QUALIFIER
+    0x00, 0x02, // bcdUSB
+    0xEF, 0x02, 0x01, // class/subclass/protocol
+    64, // bMaxPacketSize0
+    1, // bNumConfigurations
+    0, // reserved
+};
+
+fn buildStringDescriptor(index: u8, out: []u8) ?usize {
+    const text: []const u8 = switch (index) {
+        0 => "", // handled separately
+        1 => "xv6-zig",
+        2 => "xv6-zig RNDIS",
+        3 => "0001",
+        else => return null,
+    };
+    if (index == 0) {
+        out[0] = 4;
+        out[1] = 0x03;
+        out[2] = 0x09;
+        out[3] = 0x04;
+        return 4;
+    }
+    const n = text.len;
+    if (2 + n * 2 > out.len) return null;
+    out[0] = @intCast(2 + n * 2);
+    out[1] = 0x03;
+    for (text, 0..) |ch, i| {
+        out[2 + i * 2] = ch;
+        out[3 + i * 2] = 0;
+    }
+    return 2 + n * 2;
+}
+
+fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
+    const mps: u16 = if (high_speed) 512 else 64;
+    var p: usize = 0;
+    const append = struct {
+        fn bytes(dst: []u8, pos: *usize, src: []const u8) void {
+            @memcpy(dst[pos.* .. pos.* + src.len], src);
+            pos.* += src.len;
+        }
+        fn be16(dst: []u8, pos: *usize, v: u16) void {
+            dst[pos.*] = @truncate(v);
+            dst[pos.* + 1] = @truncate(v >> 8);
+            pos.* += 2;
+        }
+    };
+
+    const total: u16 = 75;
+    // Configuration descriptor
+    append.bytes(out, &p, &.{ 9, 0x02 });
+    append.be16(out, &p, total);
+    append.bytes(out, &p, &.{ 2, 1, 0, 0x80, 0xFA }); // 2 interfaces, cfg 1, bus powered, 500mA
+    // Interface association descriptor (CDC Ethernet / RNDIS)
+    append.bytes(out, &p, &.{ 8, 0x0B, 0, 2, 0x02, 0x06, 0x00, 0 });
+    // CDC communication interface
+    append.bytes(out, &p, &.{ 9, 0x04, 0, 0, 1, 0x02, 0x02, 0xFF, 0 });
+    // Header, call management, ACM, union functional descriptors
+    append.bytes(out, &p, &.{ 5, 0x24, 0x00, 0x10, 0x01 });
+    append.bytes(out, &p, &.{ 5, 0x24, 0x01, 0x00, 0x01 });
+    append.bytes(out, &p, &.{ 4, 0x24, 0x02, 0x00 });
+    append.bytes(out, &p, &.{ 5, 0x24, 0x06, 0x00, 0x01 });
+    // Interrupt IN notification endpoint (EP1 IN)
+    append.bytes(out, &p, &.{ 7, 0x05, 0x81, 0x03, 8, 0, 9 });
+    // CDC data interface
+    append.bytes(out, &p, &.{ 9, 0x04, 1, 0, 2, 0x0A, 0x00, 0x00, 0 });
+    // Bulk IN (EP2 IN)
+    append.bytes(out, &p, &.{ 7, 0x05, 0x82, 0x02 });
+    append.be16(out, &p, mps);
+    append.bytes(out, &p, &.{0});
+    // Bulk OUT (EP2 OUT)
+    append.bytes(out, &p, &.{ 7, 0x05, 0x02, 0x02 });
+    append.be16(out, &p, mps);
+    append.bytes(out, &p, &.{0});
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// EP0 control transfers
+// ---------------------------------------------------------------------------
+
+fn ep0ArmSetup() void {
+    // Receive one 8-byte SETUP packet on EP0 OUT.
+    wr(DOEPTSIZ(0), DXEPTSIZ_MC(1) | DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(8));
+    wr(DOEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    // EP0 IN is activated when we have data/status to send.
+    wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP);
+    ep0_state = .setup_wait;
+}
+
+fn ep0Stall() void {
+    wr(DOEPCTL(0), rd(DOEPCTL(0)) | DXEPCTL_STALL | DXEPCTL_CNAK);
+    wr(DIEPCTL(0), rd(DIEPCTL(0)) | DXEPCTL_STALL | DXEPCTL_CNAK);
+    ep0_state = .setup_wait;
+    ep0ArmSetup();
+}
+
+fn ep0StatusOut() void {
+    // Control read: host sends a zero-length OUT as status stage.
+    wr(DOEPTSIZ(0), DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(0));
+    wr(DOEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    ep0_state = .status_out;
+}
+
+fn ep0StatusIn() void {
+    // Control write / no-data: device sends a zero-length IN as status stage.
+    wr(DIEPTSIZ(0), DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(0));
+    wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    ep0_state = .status_in;
+}
+
+fn ep0SendNextDataIn() void {
+    if (ctrl_pos < ctrl_len) {
+        const chunk: usize = @min(@as(usize, ep0_max_packet), ctrl_len - ctrl_pos);
+        writeFifoWords(0, ctrl_buf[ctrl_pos .. ctrl_pos + chunk]);
+        wr(DIEPTSIZ(0), DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(@intCast(chunk)));
+        wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+        ctrl_pos += chunk;
+        ep0_data_in_started = true;
+        ep0_state = .data_in;
+    } else if (!ep0_data_in_started) {
+        // wLength > 0 but the response is empty: send a zero-length data packet.
+        wr(DIEPTSIZ(0), DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(0));
+        wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+        ep0_data_in_started = true;
+        ep0_state = .data_in;
+    } else {
+        ep0StatusOut();
+    }
+}
+
+fn handleRndisControlCommand() void {
+    // handleControl always writes its response into rndis_resp and returns a
+    // slice of it.
+    if (rndis.handleControl(ctrl_buf[0..ctrl_len], &rndis_resp)) |resp| {
+        rndis_resp_len = resp.len;
+        rndis_resp_ready = true;
+    }
+}
+
+fn handleControlOutComplete() void {
+    if (ctrl_is_class and ctrl_request == 0x00) {
+        handleRndisControlCommand();
+    }
+    ep0StatusIn();
+}
+
+fn handleSetup() void {
+    const bm = setup_buf[0];
+    const req = setup_buf[1];
+    const wvalue = std.mem.readInt(u16, setup_buf[2..4], .little);
+    const windex = std.mem.readInt(u16, setup_buf[4..6], .little);
+    const wlength = std.mem.readInt(u16, setup_buf[6..8], .little);
+
+    const dir_in = (bm & 0x80) != 0;
+    const req_type = bm & 0x60;
+    const standard: u8 = 0x00;
+    const class: u8 = 0x20;
+
+    ctrl_dir_in = dir_in;
+    ctrl_len = 0;
+    ctrl_pos = 0;
+    ctrl_out_expected = 0;
+    ctrl_is_rndis = false;
+    ctrl_is_class = false;
+    ctrl_request = req;
+    ep0_data_in_started = false;
+
+    if (dir_in and wlength > 0) {
+        // Default IN response length; filled below.
+        ctrl_len = 0;
+        var handled = true;
+
+        if (req_type == standard) {
+            switch (req) {
+                6 => { // GET_DESCRIPTOR
+                    const desc_type: u8 = @truncate(wvalue >> 8);
+                    const desc_index: u8 = @truncate(wvalue & 0xff);
+                    switch (desc_type) {
+                        1 => { // DEVICE
+                            @memcpy(ctrl_buf[0..device_descriptor.len], &device_descriptor);
+                            ctrl_len = device_descriptor.len;
+                        },
+                        2 => { // CONFIGURATION
+                            ctrl_len = buildConfigDescriptor(ctrl_buf[0..], is_high_speed);
+                        },
+                        3 => { // STRING
+                            if (buildStringDescriptor(desc_index, ctrl_buf[0..])) |n| {
+                                ctrl_len = n;
+                            } else handled = false;
+                        },
+                        6 => { // DEVICE_QUALIFIER
+                            @memcpy(ctrl_buf[0..qualifier_descriptor.len], &qualifier_descriptor);
+                            ctrl_len = qualifier_descriptor.len;
+                        },
+                        7 => { // OTHER_SPEED_CONFIGURATION
+                            ctrl_len = buildConfigDescriptor(ctrl_buf[0..], !is_high_speed);
+                            ctrl_buf[1] = 7;
+                        },
+                        else => handled = false,
+                    }
+                },
+                8 => { // GET_CONFIGURATION
+                    ctrl_buf[0] = if (configured) 1 else 0;
+                    ctrl_len = 1;
+                },
+                0 => { // GET_STATUS
+                    ctrl_buf[0] = 0;
+                    ctrl_buf[1] = 0;
+                    ctrl_len = 2;
+                },
+                10 => { // GET_INTERFACE
+                    ctrl_buf[0] = 0;
+                    ctrl_len = 1;
+                },
+                else => handled = false,
+            }
+        } else if (req_type == class) {
+            if (req == 0x01) { // GET_ENCAPSULATED_RESPONSE
+                if (rndis_resp_ready) {
+                    const n = @min(@min(rndis_resp_len, @as(usize, wlength)), ctrl_buf.len);
+                    @memcpy(ctrl_buf[0..n], rndis_resp[0..n]);
+                    ctrl_len = n;
+                    rndis_resp_ready = false;
+                } else {
+                    handled = false;
+                }
+            } else {
+                handled = false;
+            }
+        } else {
+            handled = false;
+        }
+
+        if (!handled) {
+            ep0Stall();
+            return;
+        }
+        const n = @min(ctrl_len, @as(usize, wlength));
+        ctrl_len = n;
+        ep0SendNextDataIn();
+        return;
+    }
+
+    // No IN data stage.
+    if (req_type == standard) {
+        switch (req) {
+            5 => { // SET_ADDRESS: DWC2 applies the new address at the end of status stage.
+                const dcfg = rd(DCFG);
+                wr(DCFG, (dcfg & ~DCFG_DEVADDR_MASK) | (@as(u32, wvalue) << 4 & DCFG_DEVADDR_MASK));
+                ep0StatusIn();
+            },
+            9 => { // SET_CONFIGURATION
+                pending_config = wvalue;
+                config_change_pending = true;
+                ep0StatusIn();
+            },
+            1, 3 => { // CLEAR_FEATURE / SET_FEATURE
+                ep0StatusIn();
+            },
+            10 => { // SET_INTERFACE
+                ep0StatusIn();
+            },
+            else => ep0Stall(),
+        }
+        return;
+    }
+
+    if (req_type == class) {
+        ctrl_is_class = true;
+        if (!dir_in and wlength > 0) {
+            // Control write with data stage (e.g. SEND_ENCAPSULATED_COMMAND).
+            ctrl_is_rndis = (req == 0x00);
+            const want: usize = @min(@as(usize, wlength), ctrl_buf.len);
+            ctrl_out_expected = want;
+            ctrl_len = 0;
+            // DWC2 should not receive more than the requested length; clamp the
+            // transfer size to the buffer we have.
+            const packets: u32 = @intCast((want + ep0_max_packet - 1) / ep0_max_packet);
+            wr(DOEPTSIZ(0), DXEPTSIZ_PKTCNT(if (packets == 0) 1 else packets) | DXEPTSIZ_XFERSIZE(@intCast(want)));
+            wr(DOEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+            ep0_state = .data_out;
+        } else if (!dir_in) {
+            // Class request with no data (SET_CONTROL_LINE_STATE, packet filter...)
+            ep0StatusIn();
+        } else {
+            ep0Stall();
+        }
+        return;
+    }
+
+    _ = windex;
+    ep0Stall();
+}
+
+fn handleEp0InComplete() void {
+    // DIEPINT(0).XFERCOMPL
+    wr(DIEPINT(0), rd(DIEPINT(0)));
+    switch (ep0_state) {
+        .data_in => ep0SendNextDataIn(),
+        .status_in => {
+            if (config_change_pending) {
+                config_change_pending = false;
+                applyConfiguration(pending_config);
+            }
+            ep0ArmSetup();
+        },
+        else => {},
+    }
+}
+
+fn handleEp0OutDone() void {
+    wr(DOEPINT(0), rd(DOEPINT(0)));
+    switch (ep0_state) {
+        .data_out => handleControlOutComplete(),
+        .status_out => ep0ArmSetup(),
+        .setup_wait => {},
+        else => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data endpoints
+// ---------------------------------------------------------------------------
+
+fn armBulkOut() void {
+    if (!configured) return;
+    const size: u32 = max_bulk_out;
+    const packets: u32 = (size + bulk_mps - 1) / bulk_mps;
+    wr(DOEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(size));
+    wr(DOEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_CNAK | DXEPCTL_EPENA);
+}
+
+fn applyConfiguration(cfg: u32) void {
+    pending_config = 0;
+    if (cfg == 1) {
+        configured = true;
+        // EP1 IN: interrupt notification endpoint, parked in NAK.
+        wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(8) |
+            DXEPCTL_TXFNUM(1) | DXEPCTL_SNAK | DXEPCTL_EPENA);
+        // EP2 OUT bulk: start the first receive transfer.
+        bulk_out_len = 0;
+        armBulkOut();
+        // EP2 IN bulk: activated by the first transmit.
+        wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_TXFNUM(2));
+        tx_active = false;
+    } else {
+        configured = false;
+        wr(DIEPCTL(1), 0);
+        wr(DIEPCTL(2), 0);
+        wr(DOEPCTL(2), 0);
+        tx_active = false;
+        tx_count = 0;
+        tx_head = 0;
+        tx_tail = 0;
+    }
+}
+
+fn processBulkOut() void {
+    var off: usize = 0;
+    var packets: usize = 0;
+    while (off + 44 <= bulk_out_len and packets < 4) : (packets += 1) {
+        const pkt = bulk_out_buf[off..bulk_out_len];
+        if (rndis.unwrapFrame(pkt)) |frame| {
+            if (rx_callback) |cb| cb(frame);
+        }
+        const msg_len: usize = std.mem.readInt(u32, pkt[4..8], .little);
+        if (msg_len == 0 or msg_len > bulk_out_len - off) break;
+        off += (msg_len + 3) & ~@as(usize, 3);
+    }
+}
+
+fn handleBulkOutDone() void {
+    wr(DOEPINT(2), rd(DOEPINT(2)));
+    if (!configured) return;
+    processBulkOut();
+    bulk_out_len = 0;
+    armBulkOut();
+}
+
+fn fillTxFifo() void {
+    if (!tx_active) return;
+    const slot = &txq[tx_head];
+    while (tx_cur_written < tx_cur_len) {
+        const avail_words = rd(DTXFSTS(2)) & 0xffff;
+        if (avail_words == 0) break;
+        const avail_bytes: usize = @as(usize, avail_words) * 4;
+        const remaining = tx_cur_len - tx_cur_written;
+        const n = @min(remaining, avail_bytes);
+        // Fifo writes are 32-bit; keep the final write aligned to a word.
+        writeFifoWords(2, slot.data[tx_cur_written .. tx_cur_written + n]);
+        tx_cur_written += n;
+    }
+}
+
+fn startBulkTx() void {
+    if (tx_active or tx_count == 0 or !configured) return;
+    const slot = &txq[tx_head];
+    tx_cur_len = slot.len;
+    tx_cur_written = 0;
+    if (tx_cur_len == 0) {
+        popTx();
+        return;
+    }
+    const packets: u32 = @intCast((tx_cur_len + bulk_mps - 1) / bulk_mps);
+    wr(DIEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(@intCast(tx_cur_len)));
+    wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) |
+        DXEPCTL_TXFNUM(2) | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    tx_active = true;
+    fillTxFifo();
+}
+
+fn popTx() void {
+    if (tx_count == 0) return;
+    tx_head = (tx_head + 1) % tx_slots;
+    tx_count -= 1;
+}
+
+fn pollBulkTx() void {
+    const ints = rd(DIEPINT(2));
+    if (ints != 0) {
+        wr(DIEPINT(2), ints);
+        if (ints & DXEPINT_XFERCOMPL != 0 and tx_active) {
+            tx_active = false;
+            popTx();
+            startBulkTx();
+            return;
+        }
+        if (ints & DXEPINT_EPDISBLD != 0) {
+            // Endpoint was disabled by a bus reset or configuration change.
+            tx_active = false;
+        }
+    }
+    if (tx_active) {
+        fillTxFifo();
+    } else {
+        startBulkTx();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RX FIFO / bus events
+// ---------------------------------------------------------------------------
+
+var rx_callback: ?*const fn (frame: []const u8) void = null;
+
+fn handleRxFifo() void {
+    var guard: usize = 0;
+    while (guard < 128) : (guard += 1) {
+        if (rd(GINTSTS) & GINTSTS_RXFLVL == 0) break;
+
+        const sts = rd(GRXSTSP);
+        const epnum = sts & 0xf;
+        const pktsts = (sts >> 17) & 0xf;
+        const bcnt = (sts >> 4) & 0x7ff;
+
+        switch (pktsts) {
+            PKTSTS_SETUPRX => {
+                if (epnum == 0 and bcnt >= 8) {
+                    readFifoWords(0, setup_buf[0..]);
+                    handleSetup();
+                } else if (bcnt > 0) {
+                    // Unexpected setup data: drain.
+                    var tmp: [64]u8 = undefined;
+                    var left = bcnt;
+                    while (left > 0) {
+                        const n = @min(left, tmp.len);
+                        readFifoWords(epnum, tmp[0..n]);
+                        left -= n;
+                    }
+                }
+            },
+            PKTSTS_OUTRX => {
+                if (epnum == 0) {
+                    if (ep0_state == .data_out and bcnt > 0) {
+                        const room = ctrl_out_expected -| ctrl_len;
+                        const n = @min(@as(usize, bcnt), room);
+                        if (n > 0) {
+                            readFifoWords(0, ctrl_buf[ctrl_len .. ctrl_len + n]);
+                            ctrl_len += n;
+                        }
+                        var drop: usize = bcnt - n;
+                        var tmp: [64]u8 = undefined;
+                        while (drop > 0) {
+                            const k = @min(drop, tmp.len);
+                            readFifoWords(0, tmp[0..k]);
+                            drop -= k;
+                        }
+                    } else if (bcnt > 0) {
+                        var tmp: [64]u8 = undefined;
+                        var left: usize = bcnt;
+                        while (left > 0) {
+                            const n = @min(left, tmp.len);
+                            readFifoWords(0, tmp[0..n]);
+                            left -= n;
+                        }
+                    }
+                } else if (epnum == 2) {
+                    const room = bulk_out_buf.len - bulk_out_len;
+                    const n = @min(@as(usize, bcnt), room);
+                    if (n > 0) {
+                        readFifoWords(2, bulk_out_buf[bulk_out_len .. bulk_out_len + n]);
+                        bulk_out_len += n;
+                    }
+                    var drop: usize = bcnt - n;
+                    var tmp: [64]u8 = undefined;
+                    while (drop > 0) {
+                        const k = @min(drop, tmp.len);
+                        readFifoWords(2, tmp[0..k]);
+                        drop -= k;
+                    }
+                } else if (bcnt > 0) {
+                    var tmp: [64]u8 = undefined;
+                    var left: usize = bcnt;
+                    while (left > 0) {
+                        const n = @min(left, tmp.len);
+                        readFifoWords(epnum, tmp[0..n]);
+                        left -= n;
+                    }
+                }
+            },
+            PKTSTS_OUTDONE => {
+                if (epnum == 0) {
+                    handleEp0OutDone();
+                } else if (epnum == 2) {
+                    handleBulkOutDone();
+                }
+            },
+            PKTSTS_SETUPDONE, PKTSTS_OUTNAK => {},
+            else => {
+                if (bcnt > 0 and pktsts == PKTSTS_OUTRX) {}
+            },
+        }
+    }
+}
+
+fn handleBusReset() void {
+    // Reset device address and all data endpoint state.
+    wr(DCFG, (rd(DCFG) & ~(DCFG_DEVADDR_MASK | DCFG_DEVSPD_MASK)) | DCFG_DEVSPD_HS | DCFG_EPMISCNT_1);
+    configured = false;
+    pending_config = 0;
+    config_change_pending = false;
+    tx_active = false;
+    tx_count = 0;
+    tx_head = 0;
+    tx_tail = 0;
+    bulk_out_len = 0;
+    ctrl_len = 0;
+    rndis_resp_ready = false;
+    rndis.resetState();
+    rndis.packet_filter = 0;
+    flushFifos();
+    // Re-arm EP0 for the first GET_DESCRIPTOR after reset.
+    ep0ArmSetup();
+}
+
+fn handleEnumDone() void {
+    const dsts = rd(DSTS);
+    is_high_speed = ((dsts & DSTS_ENUMSPD_MASK) == DSTS_ENUMSPD_HS);
+    bulk_mps = if (is_high_speed) 512 else 64;
+}
+
+fn pollBusEvents() void {
+    const sts = rd(GINTSTS);
+    if (sts & GINTSTS_USBRST != 0) {
+        wr(GINTSTS, GINTSTS_USBRST);
+        handleBusReset();
+        return;
+    }
+    if (sts & GINTSTS_ENUMDONE != 0) {
+        wr(GINTSTS, GINTSTS_ENUMDONE);
+        handleEnumDone();
+    }
+    if (sts & (GINTSTS_USBSUSP | GINTSTS_WKUPINT | GINTSTS_ERLYSUSP | GINTSTS_CONIDSTSCHNG) != 0) {
+        wr(GINTSTS, sts & (GINTSTS_USBSUSP | GINTSTS_WKUPINT | GINTSTS_ERLYSUSP | GINTSTS_CONIDSTSCHNG));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core initialisation
+// ---------------------------------------------------------------------------
+
+fn coreInit() void {
+    // Wait for AHB idle, then soft-reset the core.
+    _ = waitRegSet(GRSTCTL, GRSTCTL_AHBIDLE, 200000);
+    wr(GRSTCTL, rd(GRSTCTL) | GRSTCTL_CSFTRST);
+    _ = waitRegClear(GRSTCTL, GRSTCTL_CSFTRST, 200000);
+    delay(20000);
+
+    // Force device mode; slave FIFO mode, no DMA, polled status.
+    wr(GAHBCFG, 0);
+    var usbcfg = rd(GUSBCFG);
+    usbcfg &= ~(GUSBCFG_FORCEHOSTMODE | GUSBCFG_FORCEDEVMODE | GUSBCFG_TOUTCAL_MASK |
+        GUSBCFG_ULPI_UTMI_SEL);
+    usbcfg |= GUSBCFG_FORCEDEVMODE | 7; // TOUTCAL = 7
+    // Match the UTMI data width reported by the core.
+    const hwcfg4 = rd(GHWCFG4);
+    const width = (hwcfg4 >> 14) & 0x3;
+    if (width == 1) {
+        usbcfg |= GUSBCFG_PHYIF16;
+    } else {
+        usbcfg &= ~GUSBCFG_PHYIF16;
+    }
+    wr(GUSBCFG, usbcfg);
+    delay(20000);
+
+    // Program FIFO sizes.
+    wr(GRXFSIZ, rx_fifo_words);
+    wr(GNPTXFSIZ, np_tx_start | (np_tx_words << 16));
+    wr(DPTXFSIZN(1), ep1_tx_start | (ep1_tx_words << 16));
+    wr(DPTXFSIZN(2), ep2_tx_start | (ep2_tx_words << 16));
+    const total_words = (rd(GHWCFG3) >> 16) & 0xffff;
+    wr(GDFIFOCFG, (total_words & 0xffff) | (fifo_end << 16));
+    flushFifos();
+
+    // Clear interrupt status and masks; we poll.
+    wr(GOTGINT, 0xffffffff);
+    wr(GINTSTS, 0xffffffff);
+    wr(GINTMSK, 0);
+    wr(DAINTMSK, 0);
+    wr(DIEPMSK, 0);
+    wr(DOEPMSK, 0);
+
+    // High-speed capable device, 1 endpoint-mismatch count (DWC2 requirement).
+    wr(DCFG, DCFG_DEVSPD_HS | DCFG_EPMISCNT_1);
+
+    // Keep the soft disconnect asserted until EP0 is armed.
+    wr(DCTL, rd(DCTL) | DCTL_SFTDISCON);
+    delay(100000);
+
+    ep0ArmSetup();
+
+    // Clear global NAKs, then connect.
+    wr(DCTL, rd(DCTL) | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
+    delay(100000);
+    wr(DCTL, rd(DCTL) & ~DCTL_SFTDISCON);
+}
+
+pub fn init() void {
+    rndis.init(platform.net_mac);
+
+    // Do not touch the controller unless the SG2002 clock/PHY setup is in use.
+    if (!platform.use_dwc2_rndis) return;
+
+    phyClockResetInit();
+
+    const id = rd(GSNPSID);
+    log.info("DWC2 core id {x}", .{id});
+    if (id == 0 or id == 0xffffffff) {
+        log.err("DWC2 not responding; RNDIS gadget disabled", .{});
+        return;
+    }
+
+    coreInit();
+    present = true;
+    log.info("DWC2 RNDIS gadget initialized (mac {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
+        platform.net_mac[0], platform.net_mac[1], platform.net_mac[2],
+        platform.net_mac[3], platform.net_mac[4], platform.net_mac[5],
+    });
+}
+
+pub fn getMac() ?[6]u8 {
+    return platform.net_mac;
+}
+
+pub fn tx(frame: []const u8) bool {
+    if (!platform.use_dwc2_rndis or !present or !configured) return false;
+    if (tx_count >= tx_slots) return false;
+    const slot = &txq[tx_tail];
+    const n = rndis.wrapFrame(frame, slot.data[0..]) orelse return false;
+    slot.len = n;
+    tx_tail = (tx_tail + 1) % tx_slots;
+    tx_count += 1;
+    // Actual USB transfer happens in poll() (called from the timer tick).
+    return true;
+}
+
+pub fn poll(cb: *const fn (frame: []const u8) void) void {
+    if (!platform.use_dwc2_rndis or !present) return;
+
+    rx_callback = cb;
+
+    pollBusEvents();
+
+    // Endpoint IN completions for control endpoint.
+    if (rd(DIEPINT(0)) & (DXEPINT_XFERCOMPL | DXEPINT_EPDISBLD | DXEPINT_AHBERR) != 0) {
+        const ints = rd(DIEPINT(0));
+        if (ints & DXEPINT_XFERCOMPL != 0) {
+            handleEp0InComplete();
+        } else {
+            wr(DIEPINT(0), ints);
+        }
+    }
+    // Clear stray OUT endpoint status (setup detection happens via RXFIFO).
+    if (rd(DOEPINT(0)) != 0) {
+        const ints = rd(DOEPINT(0));
+        wr(DOEPINT(0), ints);
+    }
+
+    handleRxFifo();
+    if (configured) {
+        pollBulkTx();
+    }
+}

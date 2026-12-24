@@ -1,41 +1,56 @@
-// Physical memory layout
-
-// qemu -machine virt is set up like this,
-// based on qemu's hw/riscv/virt.c:
-
-// 00001000 -- boot ROM, provided by qemu
-// 02000000 -- CLINT
-// 0C000000 -- PLIC
-// 10000000 -- uart0
-// 10001000 -- virtio disk
-// 80000000 -- boot ROM jumps here in machine mode
-//             -kernel loads the kernel here
-// unused RAM after 80000000.
-
-// the kernel uses physical memory thus:
-// 80000000 -- entry.S, then kernel text and data
-// end -- start of kernel page allocation area
-// PHYSTOP -- end RAM used by the kernel
+//! Physical memory layout and platform constants.
+//!
+//! Board specific addresses come from `platform.zig`; the names below are kept
+//! stable because the rest of the kernel imports them from here.
+//!
+//! QEMU virt layout:
+//!   00001000 -- boot ROM
+//!   02000000 -- CLINT
+//!   0C000000 -- PLIC
+//!   10000000 -- uart0
+//!   10001000 -- virtio-mmio slot 0 (disk)
+//!   10002000 -- virtio-mmio slot 1 (net)
+//!   80000000 -- RAM (kernel loaded here in M-mode, or 0x80200000 after OpenSBI)
+//!
+//! Milk-V Duo 256M (SG2002) layout:
+//!   03000000 -- syscon / USB PHY
+//!   04140000 -- UART0 (DesignWare APB UART, 32-bit regs, stride 4)
+//!   04310000 -- SDHCI0
+//!   04340000 -- DWC2 USB OTG controller
+//!   70000000 -- PLIC (T-Head variant)
+//!   74000000 -- CLINT (timebase 25 MHz)
+//!   80000000 -- DRAM (OpenSBI at 0x80000000, kernel linked at 0x80200000)
 
 const riscv = @import("riscv.zig");
-// qemu puts UART registers here in physical memory.
-pub const uart0 = 0x10000000;
-pub const uart0_irq = 10;
+const platform = @import("platform.zig");
 
-// virtio mmio interface
-pub const virtio0 = 0x10001000;
-pub const virtio0_irq = 1;
+// ---------------------------------------------------------------------------
+// Board constants
+// ---------------------------------------------------------------------------
 
-// core local interruptor (CLINT), which contains the timer.
-pub const clint = 0x2000000;
+pub const uart0 = platform.uart_base;
+pub const uart0_irq = platform.uart_irq;
+
+/// Legacy virtio-mmio slot 0 (disk on QEMU).
+pub const virtio0 = platform.virtio_disk_base;
+pub const virtio0_irq = platform.virtio_disk_irq;
+
+/// Legacy virtio-mmio slot 1 (network on QEMU).
+pub const virtio_net = platform.virtio_net_base;
+pub const virtio_net_irq = platform.virtio_net_irq;
+
+// CLINT.  Only used on the M-mode QEMU build; the S-mode builds use SBI TIME
+// or Sstc and never touch CLINT directly.
+pub const clint = platform.clint_base;
 pub inline fn clintMtimecmp(hartid: u64) *u64 {
     return @ptrFromInt(clint + 0x4000 + 8 * hartid);
 }
-// cycles since boot.
 pub const clint_mtime: *u64 = @ptrFromInt(clint + 0xBFF8);
 
-// qemu puts platform-level interrupt controller (PLIC) here.
-pub const plic = 0x0c000000;
+// Platform-level interrupt controller.  Layout below is the SiFive/QEMU one,
+// used only when platform.use_plic is true.
+pub const plic = platform.plic_base;
+pub const plic_size = platform.plic_size;
 pub const plic_priority = plic + 0x0;
 pub const plic_pending = plic + 0x1000;
 pub inline fn plicSEnable(hart: u64) u64 {
@@ -48,29 +63,27 @@ pub inline fn plicSClaim(hart: u64) u64 {
     return plic +% 0x201004 +% (hart *% 0x2000);
 }
 
-// the kernel expects there to be RAM
-// for use by the kernel and user pages
-// from physical address 0x80000000 to PHYSTOP.
-pub const kernel_base = 0x80000000;
-pub const phy_stop = kernel_base + 128 * 1024 * 1024;
+// SG2002 USB OTG (DWC2) and USB PHY syscon.
+pub const dwc2 = platform.dwc2_base;
+pub const usbphy_syscon = platform.usbphy_syscon;
+pub const usbphy_offset = platform.usbphy_offset;
 
-// map the trampoline page to the highest address,
-// in both user and kernel space.
+// Physical memory managed by the page allocator.
+pub const kernel_base = platform.kernel_base;
+pub const phy_stop = platform.phy_stop;
+
+// Map the trampoline page to the highest address, in both user and kernel
+// space.
 pub const trampoline: u64 = riscv.max_va - @as(u64, riscv.pg_size);
 
-/// map kernel stacks beneath the trampoline,
-/// each surrounded by invalid guard pages.
+// Map kernel stacks beneath the trampoline, each preceded by an invalid
+// guard page.  Four pages per process: the SSH/network syscall paths use
+// noticeably more kernel stack than stock xv6.
+pub const kernel_stack_pages: u64 = 4;
 pub inline fn kernelStack(proc_index: u64) u64 {
-    return trampoline - (2 + proc_index * 3) * riscv.pg_size;
+    return trampoline - (kernel_stack_pages + proc_index * (kernel_stack_pages + 1)) * riscv.pg_size;
 }
 
-// User memory layout.
-// Address zero first:
-//   text
-//   original data and bss
-//   fixed-size stack
-//   expandable heap
-//   ...
-//   TRAPFRAME (p->trapframe, used by the trampoline)
-//   TRAMPOLINE (the same page as in the kernel)
+// The user trapframe sits just below the trampoline (in the user page table
+// only; kernel stacks start at the same virtual address in the kernel map).
 pub const trap_frame: u64 = trampoline - riscv.pg_size;

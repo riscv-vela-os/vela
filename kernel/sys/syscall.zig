@@ -7,6 +7,7 @@ const vm = @import("../memory/vm.zig");
 const param = @import("../param.zig");
 const Process = @import("../process/Process.zig");
 const sysfile = @import("sysfile.zig");
+const sysnet = @import("sysnet.zig");
 const sysproc = @import("sysproc.zig");
 
 const log = std.log.scoped(.syscall);
@@ -132,6 +133,11 @@ pub const SyscallID = enum(u64) {
     link = 19,
     mkdir = 20,
     close = 21,
+    socket = 22,
+    bind = 23,
+    listen = 24,
+    accept = 25,
+    poll = 26,
 };
 
 pub fn syscall() !void {
@@ -174,6 +180,11 @@ pub fn syscall() !void {
         .link => sysfile.link(),
         .mkdir => sysfile.mkdir(),
         .close => sysfile.close(),
+        .socket => sysnet.socket(),
+        .bind => sysnet.bind(),
+        .listen => sysnet.listen(),
+        .accept => sysnet.accept(),
+        .poll => sysnet.poll(),
     };
     trap_frame.a0 = result catch |err| {
         log.debug(

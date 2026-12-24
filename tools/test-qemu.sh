@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# End-to-end QEMU test for xv6-zig: boot, wait for sshd, run exec + interactive
+# pty sessions over SSH using OpenSSH's client (password auth via SSH_ASKPASS).
+#
+# Usage:
+#   tools/test-qemu.sh                       # qemu (M-mode, virtio-blk)
+#   PLATFORM=qemu-sbi tools/test-qemu.sh     # OpenSBI S-mode + virtio-blk
+#   PLATFORM=qemu-ramdisk tools/test-qemu.sh # OpenSBI S-mode + embedded ramdisk
+#
+# Environment:
+#   QEMU       QEMU binary (default: qemu-system-riscv64)
+#   OPENSBI    path to OpenSBI fw_dynamic.bin (S-mode platforms)
+#   SSH_PORT   host TCP port to use (default: 2222)
+#   OPTIMIZE   Zig optimize mode (e.g. ReleaseSafe); default: Zig's default (Debug)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PLATFORM="${PLATFORM:-qemu}"
+QEMU="${QEMU:-qemu-system-riscv64}"
+OPENSBI="${OPENSBI:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin}"
+SSH_PORT="${SSH_PORT:-2222}"
+
+if [[ "$PLATFORM" == "duo256" ]]; then
+  echo "duo256 boots on real hardware; use PLATFORM=qemu-ramdisk for the closest QEMU test" >&2
+  exit 2
+fi
+
+echo "== building platform=$PLATFORM =="
+rm -f fs.img
+ZIG_FLAGS=(-Dplatform="$PLATFORM")
+if [[ -n "${OPTIMIZE:-}" ]]; then
+  ZIG_FLAGS+=(-Doptimize="$OPTIMIZE")
+fi
+zig build mkfs user image initcode kernel "${ZIG_FLAGS[@]}"
+
+ARGS=(-machine virt -kernel zig-out/kernel/kernel -m 128M -cpu rv64 -nographic -serial mon:stdio
+      -global virtio-mmio.force-legacy=false
+      -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
+      -device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1)
+
+if [[ "$PLATFORM" == "qemu" ]]; then
+  ARGS+=(-bios none -smp 3
+         -drive file=fs.img,if=none,format=raw,id=x0
+         -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0)
+else
+  ARGS+=(-bios "$OPENSBI" -smp 1)
+  if [[ "$PLATFORM" == "qemu-sbi" ]]; then
+    ARGS+=(-drive file=fs.img,if=none,format=raw,id=x0
+           -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0)
+  fi
+fi
+
+LOG="$(mktemp /tmp/xv6-zig-qemu.XXXXXX.log)"
+ASKPASS="$(mktemp /tmp/xv6-zig-askpass.XXXXXX.sh)"
+cleanup() {
+  [[ -n "${QPID:-}" ]] && kill "$QPID" 2>/dev/null || true
+  [[ -n "${QPID:-}" ]] && wait "$QPID" 2>/dev/null || true
+  rm -f "$ASKPASS"
+}
+trap cleanup EXIT
+printf '#!/bin/sh\necho xv6\n' > "$ASKPASS"
+chmod +x "$ASKPASS"
+
+"$QEMU" "${ARGS[@]}" < /dev/null > "$LOG" 2>&1 &
+QPID=$!
+
+echo "== waiting for sshd =="
+ok=0
+for _ in $(seq 1 150); do
+  if grep -aq 'sshd: listening on port 22' "$LOG"; then ok=1; break; fi
+  if ! kill -0 "$QPID" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+if [[ "$ok" != 1 ]]; then
+  echo "sshd did not start; QEMU log:" >&2
+  tail -40 "$LOG" >&2
+  exit 1
+fi
+
+SSH_OPTS=(-p "$SSH_PORT"
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null
+  -o PreferredAuthentications=password -o PubkeyAuthentication=no -o LogLevel=ERROR
+  -o ConnectTimeout=5)
+
+run_ssh() {
+  DISPLAY=:0 SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force \
+    setsid -w timeout 25 ssh "${SSH_OPTS[@]}" "$@"
+}
+
+echo "== test 1: exec request =="
+out="$(run_ssh root@127.0.0.1 'echo SSH_EXEC_OK; ls | grep sshd')"
+echo "$out" | grep -q 'SSH_EXEC_OK'
+echo "$out" | grep -q 'sshd'
+echo "   exec OK"
+
+# QEMU's slirp hostfwd needs a moment to recycle its guest-side TCP port after
+# a forwarded connection closes; real RNDIS clients do not go through slirp.
+sleep 0.5
+echo "== test 2: interactive pty request + exit builtin =="
+out="$(printf 'echo PTY_LINE_OK\nls | grep sshd\nexit\n' | run_ssh -tt root@127.0.0.1)"
+echo "$out" | grep -q 'PTY_LINE_OK'
+echo "$out" | grep -q 'sshd'
+echo "   pty OK"
+
+sleep 0.5
+echo "== test 3: sequential second connection =="
+out="$(run_ssh root@127.0.0.1 'echo SECOND_CONN_OK')"
+echo "$out" | grep -q 'SECOND_CONN_OK'
+echo "   second connection OK"
+
+echo "ALL QEMU/SSH TESTS PASSED (platform=$PLATFORM)"

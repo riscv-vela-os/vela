@@ -138,9 +138,17 @@ int getcmd(char *buf, int nbuf) {
   return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   static char buf[100];
   int fd;
+
+  // Non-interactive mode for sshd "exec" requests: sh -c "command".
+  if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
+    if (fork1() == 0)
+      runcmd(parsecmd(argv[2]));
+    wait(0);
+    exit(0);
+  }
 
   // Ensure that three file descriptors are open.
   while ((fd = open("console", O_RDWR)) >= 0) {
@@ -152,6 +160,9 @@ int main(void) {
 
   // Read and run input commands.
   while (getcmd(buf, sizeof(buf)) >= 0) {
+    if (strcmp(buf, "exit\n") == 0 || strcmp(buf, "exit") == 0) {
+      exit(0);
+    }
     if (buf[0] == 'c' && buf[1] == 'd' && buf[2] == ' ') {
       // Chdir must be called by the parent, not the child.
       buf[strlen(buf) - 1] = 0; // chop \n

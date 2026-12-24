@@ -1,7 +1,7 @@
 const std = @import("std");
 
 const assert = @import("../diag.zig").assert;
-const virtio_disk = @import("../driver/virtio_disk.zig");
+const disk = @import("../driver/disk.zig");
 const SleepLock = @import("../lock/SleepLock.zig");
 const SpinLock = @import("../lock/SpinLock.zig");
 const param = @import("../param.zig");
@@ -111,7 +111,7 @@ fn get(dev: u32, blockno: u32) *Self {
 pub fn readFrom(dev: u32, blockno: u32) *Self {
     var buffer = get(dev, blockno);
     if (!buffer.valid) {
-        virtio_disk.diskReadWrite(buffer, false);
+        disk.diskReadWrite(buffer, false);
         buffer.valid = true;
     }
     return buffer;
@@ -120,7 +120,7 @@ pub fn readFrom(dev: u32, blockno: u32) *Self {
 /// Write buf's contents to disk. Must be locked.
 pub fn writeBack(self: *Self) void {
     assert(self.lock.holding() == true);
-    virtio_disk.diskReadWrite(self, true);
+    disk.diskReadWrite(self, true);
 }
 
 /// Release a locked buffer.

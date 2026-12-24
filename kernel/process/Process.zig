@@ -102,36 +102,33 @@ pub const Error = error{
 /// Map it high in memory, followed by an invalid
 /// guard page.
 pub fn mapStacks(kpgtbl: riscv.PageTable) !void {
+    const rw = @intFromEnum(riscv.PteFlag.r) | @intFromEnum(riscv.PteFlag.w);
     for (0..procs.len) |i| {
-        const page0 = try kmem.alloc();
-        errdefer kmem.free(page0);
-        const page1 = try kmem.alloc();
-        errdefer kmem.free(page1);
-
         const virt_addr = memlayout.kernelStack(i);
-
-        vm.kvm.map(
-            kpgtbl,
-            virt_addr,
-            @intFromPtr(page0),
-            riscv.pg_size,
-            @intFromEnum(
-                riscv.PteFlag.r,
-            ) | @intFromEnum(
-                riscv.PteFlag.w,
-            ),
-        );
-        vm.kvm.map(
-            kpgtbl,
-            virt_addr + riscv.pg_size,
-            @intFromPtr(page1),
-            riscv.pg_size,
-            @intFromEnum(
-                riscv.PteFlag.r,
-            ) | @intFromEnum(
-                riscv.PteFlag.w,
-            ),
-        );
+        const pages = memlayout.kernel_stack_pages;
+        var mapped: u64 = 0;
+        errdefer {
+            // Unwind pages mapped so far for this stack.
+            var k: u64 = 0;
+            while (k < mapped) : (k += 1) {
+                // The page table still owns the mapping; free the physical page.
+                const va = virt_addr + k * riscv.pg_size;
+                const pte = vm.walkAddr(kpgtbl, va) catch unreachable;
+                kmem.free(@ptrFromInt(pte));
+            }
+        }
+        var k: u64 = 0;
+        while (k < pages) : (k += 1) {
+            const page = try kmem.alloc();
+            vm.kvm.map(
+                kpgtbl,
+                virt_addr + k * riscv.pg_size,
+                @intFromPtr(page),
+                riscv.pg_size,
+                rw,
+            );
+            mapped += 1;
+        }
     }
 }
 
@@ -213,7 +210,7 @@ fn create() !*Self {
         @ptrCast(&proc.context),
     )[0..@sizeOf(@TypeOf(proc.context))], 0);
     proc.context.ra = @intFromPtr(&forkRet);
-    proc.context.sp = proc.kernel_stack_virtual_addr + 2 * riscv.pg_size; // stack top
+    proc.context.sp = proc.kernel_stack_virtual_addr + memlayout.kernel_stack_pages * riscv.pg_size; // stack top
 
     return proc;
 }

@@ -6,16 +6,18 @@ const vm = @import("../memory/vm.zig");
 const param = @import("../param.zig");
 const Process = @import("../process/Process.zig");
 const fs = @import("fs.zig");
+const net = @import("../net/net.zig");
 const Stat = @import("stat.zig").Stat;
 
 const log = std.log.scoped(.fs);
 
-type: enum { none, pipe, inode, device },
+type: enum { none, pipe, inode, device, socket },
 ref: u32,
 readable: bool,
 writable: bool,
 pipe: ?*fs.Pipe,
 inode: ?*fs.Inode,
+socket: ?*net.Socket,
 offset: u32,
 major: u16,
 
@@ -56,6 +58,7 @@ var file_table = struct {
         .writable = false,
         .pipe = null,
         .inode = null,
+        .socket = null,
         .offset = 0,
         .major = 0,
     }),
@@ -121,6 +124,10 @@ pub fn close(self: *Self) void {
             defer fs.journal.batch.end();
 
             copy.inode.?.put();
+        },
+        .socket => {
+            assert(copy.socket != null);
+            net.close(copy.socket.?);
         },
         .none => {},
     }
@@ -190,6 +197,9 @@ pub fn read(self: *Self, user_virt_addr: u64, len: u32) !u32 {
                 unreachable;
             }
         },
+        .socket => {
+            return try net.socketRead(self.socket.?, user_virt_addr, len);
+        },
         .none => {
             unreachable;
         },
@@ -257,6 +267,9 @@ pub fn write(self: *Self, user_virt_addr: u64, len: u32) !u32 {
             } else {
                 return Error.InodeIsNull;
             }
+        },
+        .socket => {
+            return try net.socketWrite(self.socket.?, user_virt_addr, len);
         },
         .none => {
             unreachable;

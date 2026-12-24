@@ -1,49 +1,5 @@
 const std = @import("std");
 
-const virtio_args = [_][]const u8{
-    "-global",
-    "virtio-mmio.force-legacy=false",
-    "-drive",
-    "file=fs.img,if=none,format=raw,id=x0",
-    "-device",
-    "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
-};
-
-const qemu_run_args = [_][]const u8{
-    "qemu-system-riscv64",
-    "-machine",
-    "virt",
-    "-bios",
-    "none",
-    "-kernel",
-    "zig-out/kernel/kernel",
-    "-m",
-    "128M",
-    "-cpu",
-    "rv64",
-    "-smp",
-    "3",
-    "-nographic",
-    "-serial",
-    "mon:stdio",
-} ++ virtio_args;
-
-const qemu_gdb_args = qemu_run_args ++ [_][]const u8{
-    // Enable the GDB stub.  The exact option depends on the QEMU version.
-    // This uses the newer `-gdb` option. If you have an older QEMU,
-    // you might need to use `-s -p <port>` instead.
-    "-gdb",
-    "tcp::3333",
-    "-S", // Freeze CPU at startup
-};
-
-const qemu_trace_args = qemu_gdb_args ++ [_][]const u8{
-    "-D",
-    "qemu_debug.log",
-    "-d",
-    "guest_errors,int,in_asm",
-};
-
 const cflags = [_][]const u8{
     "-Wall",
     "-Werror",
@@ -106,6 +62,81 @@ pub fn build(b: *std.Build) void {
         .abi = .none,
     });
 
+    // board selection: qemu (M-mode, default), qemu-sbi (S-mode + OpenSBI),
+    // or duo256 (Milk-V Duo 256M / SG2002, S-mode + embedded ramdisk).
+    const platform = b.option(
+        []const u8,
+        "platform",
+        "Target platform: qemu (default), qemu-sbi, qemu-ramdisk, or duo256",
+    ) orelse "qemu";
+    const valid_platform = [_][]const u8{ "qemu", "qemu-sbi", "qemu-ramdisk", "duo256" };
+    var platform_ok = false;
+    for (valid_platform) |p| {
+        if (std.mem.eql(u8, p, platform)) platform_ok = true;
+    }
+    if (!platform_ok) {
+        std.debug.panic("unknown platform '{s}' (expected qemu, qemu-sbi or duo256)", .{platform});
+    }
+    const s_mode = !std.mem.eql(u8, platform, "qemu");
+    const duo = std.mem.eql(u8, platform, "duo256");
+    const embed_ramdisk = duo or std.mem.eql(u8, platform, "qemu-ramdisk");
+    const kernel_base: u64 = if (s_mode) 0x80200000 else 0x80000000;
+    const ssh_port = b.option(u16, "ssh-port", "Host TCP port forwarded to guest port 22 (default 2222)") orelse 2222;
+    const opensbi = b.option(
+        []const u8,
+        "opensbi",
+        "Path to OpenSBI fw_dynamic.bin for S-mode QEMU platforms",
+    ) orelse "/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin";
+    const qemu_exe = b.option([]const u8, "qemu", "QEMU executable for riscv64") orelse "qemu-system-riscv64";
+
+    // Generate the kernel linker script for the selected load address.
+    const kernel_ld = b.fmt(
+        \\OUTPUT_ARCH( "riscv" )
+        \\ENTRY( _entry )
+        \\
+        \\SECTIONS
+        \\{{
+        \\  . = 0x{x};
+        \\
+        \\  .text : {{
+        \\    KEEP(*(.image_header))
+        \\    *(.text.entry)
+        \\    *(.text .text.*)
+        \\    . = ALIGN(0x1000);
+        \\    _trampoline = .;
+        \\    *(trampsec)
+        \\    . = ALIGN(0x1000);
+        \\    ASSERT(. - _trampoline == 0x1000, "error: trampoline larger than one page");
+        \\    PROVIDE(etext = .);
+        \\  }}
+        \\
+        \\  .rodata : {{
+        \\    . = ALIGN(16);
+        \\    *(.srodata .srodata.*)
+        \\    . = ALIGN(16);
+        \\    *(.rodata .rodata.*)
+        \\  }}
+        \\
+        \\  .data : {{
+        \\    . = ALIGN(16);
+        \\    *(.sdata .sdata.*)
+        \\    . = ALIGN(16);
+        \\    *(.data .data.*)
+        \\  }}
+        \\
+        \\  .bss : {{
+        \\    . = ALIGN(16);
+        \\    *(.sbss .sbss.*)
+        \\    . = ALIGN(16);
+        \\    *(.bss .bss.*)
+        \\  }}
+        \\
+        \\  PROVIDE(end = .);
+        \\}}
+        \\
+    , .{kernel_base});
+    const kernel_ld_file = b.addWriteFiles().add("kernel.ld", kernel_ld);
+
     // step --------------------------------------------------------------------
     const build_mkfs_step = b.step(
         "mkfs",
@@ -166,11 +197,13 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    var mkfs_exe: *std.Build.Step.Compile = undefined;
     {
         const mkfs = b.addExecutable(.{
             .name = "mkfs",
             .root_module = mkfs_module,
         });
+        mkfs_exe = mkfs;
 
         const build_cmd = b.addInstallArtifact(
             mkfs,
@@ -214,6 +247,7 @@ pub fn build(b: *std.Build) void {
         .language = .assembly_with_preprocessor,
     });
 
+    var user_bin_paths: [user_progs.len]std.Build.LazyPath = undefined;
     {
         const ulib = b.addLibrary(.{
             .linkage = .static,
@@ -221,7 +255,7 @@ pub fn build(b: *std.Build) void {
             .root_module = ulib_module,
         });
 
-        inline for (user_progs) |prog_name| {
+        inline for (user_progs, 0..) |prog_name, prog_idx| {
             const prog_module = b.createModule(.{
                 .root_source_file = null,
                 .target = rv64,
@@ -239,6 +273,7 @@ pub fn build(b: *std.Build) void {
                 .name = "_" ++ prog_name,
                 .root_module = prog_module,
             });
+            user_bin_paths[prog_idx] = prog.getEmittedBin();
             prog.setLinkerScript(b.path("user/user.ld"));
             prog.link_z_max_page_size = 4096;
             prog.entry = .{ .symbol_name = "main" };
@@ -257,29 +292,67 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // sshd (Zig user program) -------------------------------------------------
+    var sshd_bin_path: std.Build.LazyPath = undefined;
+    {
+        const sshd_module = b.createModule(.{
+            .root_source_file = b.path("user/sshd.zig"),
+            .target = rv64,
+            .optimize = .ReleaseSmall,
+            .code_model = .medium,
+            .omit_frame_pointer = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        });
+        const sshd = b.addExecutable(.{
+            .name = "_sshd",
+            .root_module = sshd_module,
+        });
+        sshd_bin_path = sshd.getEmittedBin();
+        sshd.setLinkerScript(b.path("user/user.ld"));
+        sshd.link_z_max_page_size = 4096;
+        sshd.link_function_sections = true;
+        sshd.link_data_sections = true;
+        sshd.link_gc_sections = true;
+        sshd.entry = .{ .symbol_name = "main" };
+
+        build_user_step.dependOn(&b.addInstallArtifact(sshd, .{
+            .dest_dir = .{
+                .override = .{ .custom = "user" },
+            },
+        }).step);
+    }
+
     // fs.img ------------------------------------------------------------------
     {
         const rm_image_cmd = b.addSystemCommand(&.{ "rm", "-f", "fs.img" });
         rm_image_cmd.setCwd(b.path("."));
         rm_image_step.dependOn(&rm_image_cmd.step);
     }
+    var image_output: std.Build.LazyPath = undefined;
     {
-        var prog_paths: [user_progs.len][]const u8 = undefined;
-        inline for (&prog_paths, user_progs) |*prog_path, prog_name| {
-            prog_path.* = "zig-out/user/" ++ "_" ++ prog_name;
-        }
-
-        const create_image_cmd = b.addSystemCommand(&[_][]const u8{
-            "zig-out/mkfs/mkfs",
-            "fs.img",
-            "misc/README",
-        });
+        const create_image_cmd = b.addRunArtifact(mkfs_exe);
         create_image_cmd.setCwd(b.path("."));
-        create_image_cmd.addArgs(&prog_paths);
-        create_image_cmd.step.dependOn(rm_image_step);
+        // Write the generated image into the build cache and expose it as a
+        // proper generated LazyPath so the kernel can embed it (duo256 build).
+        const generated_image = create_image_cmd.addOutputFileArg("fs.img");
+        image_output = generated_image;
+        create_image_cmd.addFileArg(b.path("misc/README"));
+        for (user_bin_paths) |bin_path| {
+            create_image_cmd.addFileArg(bin_path);
+        }
+        create_image_cmd.addFileArg(sshd_bin_path);
         create_image_cmd.step.dependOn(build_mkfs_step);
-        create_image_cmd.step.dependOn(build_user_step);
-        create_image_step.dependOn(&create_image_cmd.step);
+
+        // Also place fs.img in the project root for QEMU and manual tools.
+        const copy_image_cmd = b.addSystemCommand(&[_][]const u8{"cp"});
+        copy_image_cmd.setCwd(b.path("."));
+        copy_image_cmd.addFileArg(generated_image);
+        copy_image_cmd.addArg("fs.img");
+        copy_image_cmd.step.dependOn(rm_image_step);
+        copy_image_cmd.step.dependOn(&create_image_cmd.step);
+        create_image_step.dependOn(&copy_image_cmd.step);
     }
 
     // initcode ----------------------------------------------------------------
@@ -316,7 +389,15 @@ pub fn build(b: *std.Build) void {
         .stack_check = false,
         .stack_protector = false,
     });
-    kernel_module.addAssemblyFile(b.path("kernel/asm/entry.S"));
+    if (duo) {
+        // 64-byte RISC-V Linux Image header placeholder at the kernel base.
+        kernel_module.addAssemblyFile(b.path("kernel/asm/image_header.S"));
+    }
+    if (s_mode) {
+        kernel_module.addAssemblyFile(b.path("kernel/asm/entry_s.S"));
+    } else {
+        kernel_module.addAssemblyFile(b.path("kernel/asm/entry.S"));
+    }
     kernel_module.addAssemblyFile(b.path("kernel/asm/trampoline.S"));
     kernel_module.addAssemblyFile(b.path("kernel/asm/kernelvec.S"));
     kernel_module.addAssemblyFile(b.path("kernel/asm/swtch.S"));
@@ -324,17 +405,27 @@ pub fn build(b: *std.Build) void {
         .root_source_file = initcode_bin.getOutput(),
     });
 
+    // The Duo 256 has no virtio disk: embed the freshly built fs.img.
+    if (embed_ramdisk) {
+        kernel_module.addAnonymousImport("ramdisk", .{
+            .root_source_file = image_output,
+        });
+    }
+
     const kernel_build_options = b.addOptions();
     kernel_build_options.addOption([]const u8, "log_level", chosen_log_level);
+    kernel_build_options.addOption([]const u8, "platform", platform);
     kernel_module.addOptions("build_options", kernel_build_options);
 
+    var kernel_bin_path: std.Build.LazyPath = undefined;
     {
         const kernel = b.addExecutable(.{
             .name = "kernel",
             .root_module = kernel_module,
             .linkage = .static,
         });
-        kernel.setLinkerScript(b.path("kernel/kernel.ld"));
+        kernel_bin_path = kernel.getEmittedBin();
+        kernel.setLinkerScript(kernel_ld_file);
         kernel.link_z_max_page_size = 4096;
         kernel.link_function_sections = true;
         kernel.link_data_sections = true;
@@ -350,28 +441,112 @@ pub fn build(b: *std.Build) void {
             },
         );
         build_cmd.step.dependOn(gen_initcode_step);
+        if (embed_ramdisk) {
+            // fs.img must exist before the kernel embeds it.
+            build_cmd.step.dependOn(create_image_step);
+            build_kernel_step.dependOn(create_image_step);
+        }
         build_kernel_step.dependOn(&build_cmd.step);
 
-        const run_cmd = b.addSystemCommand(&qemu_run_args);
-        if (!keep_fsimg) {
-            run_cmd.step.dependOn(create_image_step);
-        }
-        run_cmd.step.dependOn(build_kernel_step);
-        run_kernel_step.dependOn(&run_cmd.step);
+        if (!duo) {
+            var qargs: std.ArrayList([]const u8) = .empty;
+            defer qargs.deinit(b.allocator);
+            const smp = if (s_mode) "1" else "3";
+            const bios = if (s_mode) opensbi else "none";
+            qargs.appendSlice(b.allocator, &.{
+                qemu_exe,  "-machine",  "virt",    "-bios",                          bios,   "-kernel", "zig-out/kernel/kernel",
+                "-m",      "128M",      "-cpu",    "rv64",                           "-smp", smp,       "-nographic",
+                "-serial", "mon:stdio", "-global", "virtio-mmio.force-legacy=false",
+            }) catch @panic("OOM");
+            if (!embed_ramdisk) {
+                qargs.appendSlice(b.allocator, &.{
+                    "-drive",  "file=fs.img,if=none,format=raw,id=x0",
+                    "-device", "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+                }) catch @panic("OOM");
+            }
+            const netdev = b.fmt("user,id=n0,hostfwd=tcp:127.0.0.1:{d}-:22", .{ssh_port});
+            qargs.appendSlice(b.allocator, &.{
+                "-netdev", netdev,
+                "-device", "virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1",
+            }) catch @panic("OOM");
 
-        const debug_cmd = b.addSystemCommand(&qemu_gdb_args);
-        if (!keep_fsimg) {
-            debug_cmd.step.dependOn(create_image_step);
-        }
-        debug_cmd.step.dependOn(build_kernel_step);
-        debug_kernel_step.dependOn(&debug_cmd.step);
+            const run_cmd = b.addSystemCommand(qargs.items);
+            if (!keep_fsimg) run_cmd.step.dependOn(create_image_step);
+            run_cmd.step.dependOn(build_kernel_step);
+            run_kernel_step.dependOn(&run_cmd.step);
 
-        const trace_cmd = b.addSystemCommand(&qemu_trace_args);
-        if (!keep_fsimg) {
-            trace_cmd.step.dependOn(create_image_step);
+            var dargs: std.ArrayList([]const u8) = .empty;
+            defer dargs.deinit(b.allocator);
+            dargs.appendSlice(b.allocator, qargs.items) catch @panic("OOM");
+            dargs.appendSlice(b.allocator, &.{ "-gdb", "tcp::3333", "-S" }) catch @panic("OOM");
+            const debug_cmd = b.addSystemCommand(dargs.items);
+            if (!keep_fsimg) debug_cmd.step.dependOn(create_image_step);
+            debug_cmd.step.dependOn(build_kernel_step);
+            debug_kernel_step.dependOn(&debug_cmd.step);
+
+            dargs.appendSlice(b.allocator, &.{ "-D", "qemu_debug.log", "-d", "guest_errors,int,in_asm" }) catch @panic("OOM");
+            const trace_cmd = b.addSystemCommand(dargs.items);
+            if (!keep_fsimg) trace_cmd.step.dependOn(create_image_step);
+            trace_cmd.step.dependOn(build_kernel_step);
+            trace_kernel_step.dependOn(&trace_cmd.step);
         }
-        trace_cmd.step.dependOn(build_kernel_step);
-        trace_kernel_step.dependOn(&trace_cmd.step);
+    }
+
+    // Duo 256M boot artifacts --------------------------------------------------
+    {
+        if (duo) {
+            const mkimg = b.addSystemCommand(&.{"python3"});
+            mkimg.addFileArg(b.path("tools/mkimage_riscv.py"));
+            mkimg.addArg("image");
+            mkimg.addFileArg(kernel_bin_path);
+            const image_file = mkimg.addOutputFileArg("Image");
+
+            const mkimg_scr = b.addSystemCommand(&.{"python3"});
+            mkimg_scr.addFileArg(b.path("tools/mkimage_riscv.py"));
+            mkimg_scr.addArg("bootscr");
+            mkimg_scr.addFileArg(b.path("tools/boot.cmd"));
+            const scr_file = mkimg_scr.addOutputFileArg("boot.scr");
+
+            const install_image = b.addInstallFileWithDir(image_file, .{ .custom = "duo" }, "Image");
+            const install_elf = b.addInstallFileWithDir(kernel_bin_path, .{ .custom = "duo" }, "kernel.elf");
+            const install_scr = b.addInstallFileWithDir(scr_file, .{ .custom = "duo" }, "boot.scr");
+
+            const duo_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (Image, boot.scr, kernel.elf)");
+            duo_step.dependOn(&install_image.step);
+            duo_step.dependOn(&install_elf.step);
+            duo_step.dependOn(&install_scr.step);
+            duo_step.dependOn(build_kernel_step);
+        } else {
+            const warn_cmd = b.addSystemCommand(&.{
+                "sh",                                                      "-c",
+                "echo 'duo-image requires -Dplatform=duo256' >&2; exit 1",
+            });
+            const banner_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (requires -Dplatform=duo256)");
+            banner_step.dependOn(&warn_cmd.step);
+        }
+    }
+
+    // native SSH protocol test server (host side, uses libc) ----------------
+    {
+        const sshlib_host = b.createModule(.{
+            .root_source_file = b.path("user/sshlib.zig"),
+            .target = native,
+            .optimize = .Debug,
+        });
+        const host_test_mod = b.createModule(.{
+            .root_source_file = b.path("tools/ssh_host_test.zig"),
+            .target = native,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        host_test_mod.addImport("sshlib", sshlib_host);
+        const ssh_host_test = b.addExecutable(.{
+            .name = "ssh-host-test",
+            .root_module = host_test_mod,
+        });
+        const host_test_step = b.step("ssh-host-test", "Build the native SSH protocol test server");
+        const install_host_test = b.addInstallArtifact(ssh_host_test, .{});
+        host_test_step.dependOn(&install_host_test.step);
     }
 
     // zls build-on-save
@@ -381,13 +556,14 @@ pub fn build(b: *std.Build) void {
             .root_module = kernel_module,
             .linkage = .static,
         });
-        exe_check.setLinkerScript(b.path("kernel/kernel.ld"));
+        exe_check.setLinkerScript(kernel_ld_file);
         exe_check.link_z_max_page_size = 4096;
         exe_check.link_function_sections = true;
         exe_check.link_data_sections = true;
         exe_check.link_gc_sections = true;
         exe_check.entry = .{ .symbol_name = "_entry" };
 
+        if (embed_ramdisk) exe_check.step.dependOn(create_image_step);
         // some error are lazy, has to run install step so zls can give us feedback
         b.installArtifact(exe_check);
 

@@ -1,11 +1,13 @@
 const std = @import("std");
 
 const assert = @import("diag.zig").assert;
+const disk = @import("driver/disk.zig");
 const plic = @import("driver/plic.zig");
+const platform = @import("platform.zig");
 const uart = @import("driver/uart.zig");
-const virtio_disk = @import("driver/virtio_disk.zig");
 const SpinLock = @import("lock/SpinLock.zig");
 const memlayout = @import("memlayout.zig");
+const net = @import("net/net.zig");
 const Cpu = @import("process/Cpu.zig");
 const Process = @import("process/Process.zig");
 const riscv = @import("riscv.zig");
@@ -20,6 +22,9 @@ extern fn userRet() void;
 
 // in kernelvec.S, calls kernelTrap().
 extern fn kernelVec() void;
+
+// SBI TIME extension, implemented in asm/entry_s.S.
+extern fn sbiSetTimer(stime: u64) void;
 
 const InterruptSource = enum { unknown, external_device, timer };
 
@@ -113,7 +118,7 @@ pub fn userTrapRet() callconv(.c) void {
     const trap_frame = proc.trap_frame.?;
     trap_frame.kernel_satp = riscv.satp.read(); // kernel page table
     trap_frame.kernel_sp =
-        proc.kernel_stack_virtual_addr + 2 * riscv.pg_size; // reset kernel stack to stack top
+        proc.kernel_stack_virtual_addr + memlayout.kernel_stack_pages * riscv.pg_size; // reset kernel stack to stack top
     trap_frame.kernel_trap = @intFromPtr(&userTrap);
     trap_frame.kernel_hartid = riscv.tp.read(); // hartid for Cpu.id()
 
@@ -176,24 +181,40 @@ pub export fn kernelTrap() callconv(.c) void {
 
 fn clockIntr() void {
     if (Cpu.id() == 0) {
-        ticks_lock.acquire();
-        defer ticks_lock.release();
+        {
+            ticks_lock.acquire();
+            defer ticks_lock.release();
 
-        ticks +%= 1;
-        Process.wakeUp(@intFromPtr(&ticks));
+            ticks +%= 1;
+            Process.wakeUp(@intFromPtr(&ticks));
+        }
+
+        // On polled platforms (Duo 256, qemu-sbi) the serial console and the
+        // network/USB gadgets are serviced from the 10 ms clock tick.
+        if (!platform.use_plic) {
+            uart.poll();
+            if (platform.use_virtio_disk) disk.intr();
+        }
+        // Networking is always polled from the clock tick (virtio-net on
+        // QEMU, DWC2/RNDIS gadget on the Duo 256).
+        net.poll();
     }
 
-    // ask for the next timer interrupt. this also clears
-    // the interrupt request. 1000000 is about a tenth
-    // of a second.
-    riscv.stimecmp.write(riscv.time.read() +% 1000000);
+    // Ask for the next timer interrupt.  Writing stimecmp (Sstc) also clears
+    // the pending interrupt; with SBI the SBI implementation does the same.
+    const next = riscv.time.read() +% platform.tick_cycles;
+    if (platform.use_sbi_timer) {
+        sbiSetTimer(next);
+    } else {
+        riscv.stimecmp.write(next);
+    }
 }
 
 pub fn detectInterruptSource() InterruptSource {
     const scause = riscv.scause.read();
 
-    if (scause == 0x8000000000000009) {
-        // this is a supervisor externel interrupt, via PLIC.
+    if (scause == 0x8000000000000009 and platform.use_plic) {
+        // this is a supervisor external interrupt, via PLIC.
 
         // irq indicates which device interrupted.
         const irq = plic.claim();
@@ -201,7 +222,7 @@ pub fn detectInterruptSource() InterruptSource {
         if (irq == memlayout.uart0_irq) {
             uart.intr();
         } else if (irq == memlayout.virtio0_irq) {
-            virtio_disk.intr();
+            disk.intr();
         } else if (irq > 0) {
             log.err("unexpected interrupt irq={d}\n", .{irq});
         }

@@ -127,14 +127,10 @@ int main(int argc, char *argv[]) {
 
   for (i = 2; i < argc; i++) {
     char *shortname;
-    // get rid of "zig-out/user/"
-    if (strncmp(argv[i], "zig-out/user/", 13) == 0)
-      shortname = argv[i] + 13;
-    // get rid of "misc/"
-    else if (strncmp(argv[i], "misc/", 5) == 0)
-      shortname = argv[i] + 5;
-    else
-      shortname = argv[i];
+    // Files may be passed with arbitrary directory prefixes (for example
+    // Zig build cache paths); the on-disk name is always the basename.
+    char *slash = strrchr(argv[i], '/');
+    shortname = slash ? slash + 1 : argv[i];
 
     assert(index(shortname, '/') == 0);
 

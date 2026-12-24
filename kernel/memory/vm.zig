@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = @import("../diag.zig").assert;
 const memlayout = @import("../memlayout.zig");
 const kmem = @import("../memory/kmem.zig");
+const platform = @import("../platform.zig");
 const Process = @import("../process/Process.zig");
 const riscv = @import("../riscv.zig");
 const utils = @import("../utils.zig");
@@ -194,14 +195,43 @@ pub const kvm = struct {
             rw_permission,
         );
 
+        // virtio mmio net interface (QEMU only; harmless mapping elsewhere)
+        kvm.map(
+            kpgtbl,
+            memlayout.virtio_net,
+            memlayout.virtio_net,
+            riscv.pg_size,
+            rw_permission,
+        );
+
         // PLIC
         kvm.map(
             kpgtbl,
             memlayout.plic,
             memlayout.plic,
-            0x4000000,
+            memlayout.plic_size,
             rw_permission,
         );
+
+        // SG2002 USB gadget registers and USB PHY syscon (Duo only).
+        if (platform.use_dwc2_rndis) {
+            kvm.map(
+                kpgtbl,
+                memlayout.dwc2,
+                memlayout.dwc2,
+                0x10000,
+                rw_permission,
+            );
+            // Top syscon covers USB PHY (0x48), clock gates (0x3002000) and
+            // reset controller (0x3003000).
+            kvm.map(
+                kpgtbl,
+                memlayout.usbphy_syscon,
+                memlayout.usbphy_syscon,
+                0x4000,
+                rw_permission,
+            );
+        }
 
         // map kernel text executable and read-only.
         kvm.map(

@@ -36,4 +36,9 @@ entry("getpid");
 entry("sbrk");
 entry("sleep");
 entry("uptime");
+entry("socket");
+entry("bind");
+entry("listen");
+entry("accept");
+entry("poll");
 
