@@ -248,7 +248,7 @@ static void print_history(void) {
 }
 
 static void print_help(void) {
-  printf("xv6-zig shell\n");
+  printf("vela shell\n");
   printf("builtins: cd [dir|-]  pwd  exit  clear  history  help  true  false\n");
   printf("commands: ls cat cp touch mkdir rm ln grep wc echo\n");
   printf("          ps top free df uptime uname sleep kill hostname whoami\n");
@@ -353,7 +353,7 @@ static int builtin(char *line) {
 int getcmd(char *buf, int nbuf) {
   char prompt[200];
   int n = 0, i = 0;
-  const char *prefix = "root@xv6:";
+  const char *prefix = "root@vela:";
   const char *suffix = "# ";
   while (prefix[n] && n < (int)sizeof(prompt) - 1) {
     prompt[n] = prefix[n];

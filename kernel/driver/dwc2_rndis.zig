@@ -416,8 +416,8 @@ fn buildStringDescriptor(index: u8, out: []u8) ?usize {
         return 2 + n * 2;
     }
     const text: []const u8 = switch (index) {
-        1 => "xv6-zig",
-        2 => if (usb_ncm) "xv6-zig NCM" else "xv6-zig RNDIS",
+        1 => "vela",
+        2 => if (usb_ncm) "vela NCM" else "vela RNDIS",
         3 => "0001",
         else => return null,
     };

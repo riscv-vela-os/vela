@@ -25,7 +25,7 @@
 | 默认登录凭据 | 官方镜像：`root`，密码 `milkv`，SSH 默认开启 | `sshd` 默认用户 `root`、密码改为 `milkv`；监听 TCP 22 | 已对齐 |
 | 主机侧免驱性 | CDC-NCM 在 Linux、macOS、Windows 10+ 免驱；旧 Windows 需手动装 NCM 驱动；RNDIS 在 Windows 需 RNDIS 驱动 | 默认 NCM，描述符与 Linux `f_ncm` 一致；RNDIS 构建保留；文档分别说明 | 已对齐（真实主机枚举待实机验证） |
 | 硬件接口/内存 | SG2002：256 MiB DRAM @ `0x80000000`；PLIC `0x70000000`；CLINT `0x74000000` (25 MHz)；USB OTG `0x04340000`；USB PHY syscon `0x03000048`；UART0 `0x04140000` | 内核管理低 128 MiB（`0x80000000–0x88000000`）；DWC2/PHY/时钟/复位依据主线 Linux 和 TRM 地址实现；SBI TIME 定时器 25 MHz/10 ms tick | 已对齐（DWC2/时钟/复位仍需实机验证） |
-| 登录后常用命令/Shell | 官方文档未规定 xv6 侧命令；作为可交互系统应具备基本进程/内存/文件系统查看与 shell 体验 | 新增 `top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`whoami`、`hostname`；shell 提示符 `root@xv6:<cwd>#`、`pwd`/`cd`/`history`/`help`/`exit`/`clear` 内建、历史扩展 `!!`/`!N`、任意目录下按根目录查找命令；`printf` 支持宽度/对齐/精度 | 已完成（QEMU 端到端测试通过） |
+| 登录后常用命令/Shell | 官方文档未规定本系统侧命令；作为可交互系统应具备基本进程/内存/文件系统查看与 shell 体验 | 新增 `top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`whoami`、`hostname`；shell 提示符 `root@vela:<cwd>#`、`pwd`/`cd`/`history`/`help`/`exit`/`clear` 内建、历史扩展 `!!`/`!N`、任意目录下按根目录查找命令；`printf` 支持宽度/对齐/精度 | 已完成（QEMU 端到端测试通过） |
 
 ## 2. 与官方镜像的已知差异（有意为之）
 

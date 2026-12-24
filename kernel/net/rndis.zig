@@ -66,7 +66,7 @@ const supported_oids = [_]u32{
     OID_802_3_MULTICAST_LIST,
 };
 
-const vendor_description = "xv6-zig RNDIS";
+const vendor_description = "vela RNDIS";
 
 pub var mac: [6]u8 = .{ 0x02, 0x52, 0x4e, 0x44, 0x53, 0x01 };
 pub var packet_filter: u32 = 0;

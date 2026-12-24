@@ -20,8 +20,8 @@ int main(int argc, char **argv) {
   }
   if (show_a) { show_s = show_n = show_r = show_m = 1; }
   int first = 1;
-  if (show_s) { printf("xv6-zig"); first = 0; }
-  if (show_n) { if (!first) printf(" "); printf("xv6-zig"); first = 0; }
+  if (show_s) { printf("vela"); first = 0; }
+  if (show_n) { if (!first) printf(" "); printf("vela"); first = 0; }
   if (show_r) { if (!first) printf(" "); printf("1.0"); first = 0; }
   if (show_m) { if (!first) printf(" "); printf("riscv64"); first = 0; }
   printf("\n");

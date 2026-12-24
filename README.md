@@ -1,4 +1,4 @@
-# xv6-zig：面向 Milk-V Duo 256M 的 RISC-V xv6 操作系统
+# Vela：面向 Milk-V Duo 256M 的 RISC-V 操作系统
 
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
@@ -9,10 +9,11 @@
 - **USB 网络（Duo 256M）**：默认 **CDC-NCM + DHCP**（与官方 V1.1.2+ 镜像一致），可选 `-Dduo-usb-net=rndis` 构建 RNDIS；板端 IP `192.168.42.1`，主机自动获取 `192.168.42.x`
 - **常用命令与 Shell**：`top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`whoami`、`hostname` 等；交互式 shell 带路径提示符、历史、内建命令、跨目录命令查找
 - **默认凭据**：用户名 `root`，密码 `milkv`（与官方 Milk-V 镜像默认密码一致；在 `user/sshd.zig` 中修改）
+- **项目名称**：**Vela**（代码/主机名/命令标识统一使用小写 `vela`）
 
 > ⚠️ **安全提示**：这是教学/实验性质的操作系统。主机密钥是编译进内核的固定演示密钥，密码明文校验且默认公开，没有 rekey、端口转发、SCP/SFTP；请勿暴露到不可信网络。详见 [限制与安全](#限制与安全)。
 >
-> 📋 对照官方 Milk-V Duo 256M 文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
+> Vela 是一个独立实现、基于 xv6 架构与接口的操作系统；对照官方 Milk-V Duo 256M 文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 
 ---
 
@@ -45,19 +46,19 @@ ssh -p 2222 root@127.0.0.1
 ssh -p 2222 root@127.0.0.1 'uname -a; uptime; ps; df'
 ```
 
-串口控制台同样可用（`Ctrl-A x` 退出 QEMU），提示符形如 `root@xv6:/# `。
+串口控制台同样可用（`Ctrl-A x` 退出 QEMU），提示符形如 `root@vela:/# `。
 
 ### 运行命令示例
 
 ```text
-root@xv6:/# top -n 2          # 进程/内存/CPU 概览（默认刷新 5 次，-n 0 持续刷新）
-root@xv6:/# ps                # 进程表（PID/PPID/状态/内存/CPU 时间/名称）
-root@xv6:/# free              # 物理内存页统计
-root@xv6:/# df                # 根文件系统块与 inode 使用情况
-root@xv6:/# uname -a          # xv6-zig xv6-zig 1.0 riscv64
-root@xv6:/# uptime            # 运行时长（10 ms tick）
-root@xv6:/# mkdir d; cd d; pwd; cd -; history
-root@xv6:/# help              # shell 内建命令与常用命令
+root@vela:/# top -n 2          # 进程/内存/CPU 概览（默认刷新 5 次，-n 0 持续刷新）
+root@vela:/# ps                # 进程表（PID/PPID/状态/内存/CPU 时间/名称）
+root@vela:/# free              # 物理内存页统计
+root@vela:/# df                # 根文件系统块与 inode 使用情况
+root@vela:/# uname -a          # vela vela 1.0 riscv64
+root@vela:/# uptime            # 运行时长（10 ms tick）
+root@vela:/# mkdir d; cd d; pwd; cd -; history
+root@vela:/# help              # shell 内建命令与常用命令
 ```
 
 ### 自动端到端测试
@@ -200,19 +201,19 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 | `ps` | 进程表快照（PID、PPID、状态、虚拟内存 KB、CPU 时间、命令名） |
 | `free` | 物理内存总/已用/空闲（KB 与页数）、进程数、CPU 数、tick 说明 |
 | `df` | 根文件系统 1K 块总量/已用/可用/使用率，以及 inode 总量/已用/空闲 |
-| `uname [-a\|-s\|-n\|-r\|-m]` | `xv6-zig xv6-zig 1.0 riscv64` |
+| `uname [-a\|-s\|-n\|-r\|-m]` | `vela vela 1.0 riscv64` |
 | `uptime` | 运行时长（格式化 `HH:MM:SS` 与秒/tick 计数） |
 | `sleep seconds...` | 休眠指定秒数（1 秒 = 100 个 10 ms tick） |
 | `clear` | 发送 ANSI 清屏序列（同时提供 shell 内建 `clear`） |
 | `touch file...` | 创建空文件/更新时间戳语义（xv6 无时间戳，等价创建） |
 | `cp src dst` | 复制文件 |
-| `whoami` / `hostname` | 输出 `root` / `xv6-zig` |
+| `whoami` / `hostname` | 输出 `root` / `vela` |
 
 原有 `ls`、`cat`、`echo`、`grep`、`wc`、`mkdir`、`rm`、`ln`、`kill` 等继续可用。
 
 ### 4.2 Shell 体验改进（`user/sh.c`）
 
-- 提示符显示用户、主机与当前逻辑路径：`root@xv6:/path# `（`cd` 后实时更新）
+- 提示符显示用户、主机与当前逻辑路径：`root@vela:/path# `（`cd` 后实时更新）
 - 内建命令（在 shell 进程内执行）：
   - `cd [dir]`（无参数回 `/`；`cd -` 返回上一个目录并打印新路径）
   - `pwd`、`exit`/`logout`、`clear`、`help`、`history`、`true`、`false`

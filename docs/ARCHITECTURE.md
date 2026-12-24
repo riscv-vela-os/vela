@@ -1,4 +1,4 @@
-# xv6-zig 架构说明
+# Vela 架构说明
 
 本文档描述内核、网络栈、SSH 服务与构建产物之间的关系。代码以 Zig 为主，用户工具链保留了 zv6/xv6 的 C 用户程序。
 
@@ -152,7 +152,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - 设备类 `EF/02/01`（IAD），VID:PID `0525:A4A2`；
   - IAD（CDC/06/00）+ 控制接口（class 02/02/FF，1 个中断 IN 端点 EP1 0x81，8 字节）+ Header/CallMgmt/ACM/Union 功能描述符 + 数据接口（class 0A，2 个批量端点 EP2 IN 0x82 / EP2 OUT 0x02）；
   - 高速枚举报 bulk MPS=512，全速时动态返回 MPS=64 的配置描述符；设备/配置/字符串/qualifier/other-speed 描述符均支持；
-  - 字符串：`xv6-zig`、`xv6-zig RNDIS`（NCM 模式为 `xv6-zig NCM`）、`0001`。
+  - 字符串：`vela`、`vela RNDIS`（NCM 模式为 `vela NCM`）、`0001`。
 - EP0 控制状态机（FIFO 模式）：
   - SETUP 以 RXFIFO 的 `SETUPRX` 状态事件到达，读 8 字节后解析标准/类请求；
   - 控制读：按 64 字节分包写入 EP0 IN FIFO（`DIEPTSIZ0` PKTCNT=1 + XFERSIZE），完成中断后继续下一包，最后以 `DOEPTSIZ0` 零长 OUT 接收状态阶段；

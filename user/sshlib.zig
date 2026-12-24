@@ -1,4 +1,4 @@
-//! Compact SSH-2 server protocol used by the xv6-zig `sshd`.
+//! Compact SSH-2 server protocol used by the vela `sshd`.
 //!
 //! Supported algorithms:
 //!   kex:        curve25519-sha256, curve25519-sha256@libssh.org
@@ -21,7 +21,7 @@ const X25519 = std.crypto.dh.X25519;
 const Aes128 = std.crypto.core.aes.Aes128;
 const AesCtx = std.crypto.core.aes.AesEncryptCtx(Aes128);
 
-pub const server_banner = "SSH-2.0-xv6-zig_1.0";
+pub const server_banner = "SSH-2.0-vela_1.0";
 
 /// Demo host key seed.  It is compiled into the kernel image; this is a
 /// teaching OS, not a hardened server.  Replace it to change the fingerprint.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end QEMU test for xv6-zig: boot, wait for sshd, run exec + interactive
+# End-to-end QEMU test for vela: boot, wait for sshd, run exec + interactive
 # pty sessions over SSH using OpenSSH's client (password auth via SSH_ASKPASS).
 #
 # Usage:
@@ -52,8 +52,8 @@ else
   fi
 fi
 
-LOG="$(mktemp /tmp/xv6-zig-qemu.XXXXXX.log)"
-ASKPASS="$(mktemp /tmp/xv6-zig-askpass.XXXXXX.sh)"
+LOG="$(mktemp /tmp/vela-qemu.XXXXXX.log)"
+ASKPASS="$(mktemp /tmp/vela-askpass.XXXXXX.sh)"
 cleanup() {
   [[ -n "${QPID:-}" ]] && kill "$QPID" 2>/dev/null || true
   [[ -n "${QPID:-}" ]] && wait "$QPID" 2>/dev/null || true
@@ -119,13 +119,13 @@ echo "$out" | grep -q 'PID  PPID STATE'
 echo "$out" | grep -q 'Mem:'
 echo "$out" | grep -q '1K-blocks'
 echo "$out" | grep -q 'riscv64'
-echo "$out" | grep -q 'xv6-zig top'
+echo "$out" | grep -q 'vela top'
 echo "   ps/free/df/uname/uptime/top OK"
 
 sleep 0.5
 echo "== test 5: shell builtins and cwd tracking =="
 out="$(printf 'pwd\nmkdir d\ncd d\npwd\ncd -\npwd\nhistory\nexit\n' | run_ssh -tt root@127.0.0.1)"
-echo "$out" | grep -q 'root@xv6:/d#'
+echo "$out" | grep -q 'root@vela:/d#'
 echo "$out" | grep -q '/d'
 echo "$out" | grep -q 'history'
 echo "   pwd/cd/history/prompt OK"

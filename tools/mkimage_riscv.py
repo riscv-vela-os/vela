@@ -143,11 +143,11 @@ def build_fit(image_path, dtb_path, out_path, config_name="config-sg2002_milkv_d
     f = FdtBuilder()
     f.begin("")
     f.prop_u32("timestamp", int(time.time()))
-    f.prop_str("description", "xv6-zig Milk-V Duo 256M FIT image")
+    f.prop_str("description", "vela Milk-V Duo 256M FIT image")
     f.prop_u32("#address-cells", 1)
     f.begin("images")
     f.begin("kernel-1")
-    f.prop_str("description", "xv6-zig kernel Image (gzip)")
+    f.prop_str("description", "vela kernel Image (gzip)")
     f.prop("data", image_gz)
     f.prop_str("type", "kernel")
     f.prop_str("arch", "riscv")
@@ -175,7 +175,7 @@ def build_fit(image_path, dtb_path, out_path, config_name="config-sg2002_milkv_d
     f.begin("configurations")
     f.prop_str("default", config_name)
     f.begin(config_name)
-    f.prop_str("description", "boot xv6-zig from Milk-V Duo 256M SD boot partition")
+    f.prop_str("description", "boot vela from Milk-V Duo 256M SD boot partition")
     f.prop_str("kernel", "kernel-1")
     f.prop_str("fdt", "fdt-1")
     f.end()
@@ -201,7 +201,7 @@ def build_bootscr(cmd_path, out_path):
     hdr[29] = 26  # IH_ARCH_RISCV
     hdr[30] = 6   # IH_TYPE_SCRIPT
     hdr[31] = 0   # IH_COMP_NONE
-    name = b"xv6-zig boot script"
+    name = b"vela boot script"
     hdr[32:32 + len(name)] = name
     hcrc = zlib.crc32(hdr) & 0xFFFFFFFF
     struct.pack_into(">I", hdr, 4, hcrc)

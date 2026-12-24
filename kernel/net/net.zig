@@ -1,4 +1,4 @@
-//! Minimal TCP/IP stack for xv6-zig.
+//! Minimal TCP/IP stack for vela.
 //!
 //! Scope: Ethernet, ARP, IPv4, ICMP echo, and a server-side TCP subset that is
 //! sufficient for an SSH server (listen / accept / blocking read / blocking

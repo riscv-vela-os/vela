@@ -1,4 +1,4 @@
-// top: periodic process/memory overview for xv6-zig.
+// top: periodic process/memory overview for vela.
 // Usage: top [-n count]   (count=0 refreshes until killed; default 5)
 #include "include/types.h"
 #include "user/user.h"
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
     nshown = ncur < 16 ? ncur : 16;
 
     write(1, "\033[H\033[2J", 7);
-    printf("xv6-zig top - up %s, %u CPU%s, %u process%s, tick 10 ms\n",
+    printf("vela top - up %s, %u CPU%s, %u process%s, tick 10 ms\n",
            upbuf, mem.ncpu, mem.ncpu == 1 ? "" : "s", mem.nproc, mem.nproc == 1 ? "" : "es");
     printf("Mem: %luK total, %luK used, %luK free (%lu pages)\n",
            mem.total_pages * 4, (mem.total_pages - mem.free_pages) * 4,

@@ -4,6 +4,6 @@
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
-  printf("xv6-zig\n");
+  printf("vela\n");
   exit(0);
 }

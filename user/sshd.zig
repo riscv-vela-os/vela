@@ -1,4 +1,4 @@
-//! xv6-zig SSH server user program.
+//! vela SSH server user program.
 //!
 //! Speaks SSH-2 over the kernel's TCP stack, authenticates `root` with the
 //! password `milkv` (the official Milk-V default; see sshd_password), and attaches channel data to a shell
@@ -293,7 +293,7 @@ const Xv6Sys = struct {
         h.update(std.mem.asBytes(&up));
         h.update(std.mem.asBytes(&pid));
         h.update(std.mem.asBytes(&frame));
-        const salt = "xv6-zig sshd seed";
+        const salt = "vela sshd seed";
         h.update(salt);
         var out: [32]u8 = undefined;
         h.final(&out);
