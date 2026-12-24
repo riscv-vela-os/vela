@@ -59,6 +59,7 @@ context: Context, // swtch() here to run process
 opened_files: [param.n_ofile]?*fs.File, // Opened files
 cwd: ?*fs.Inode, // Current directory
 name: [16]u8, // Process name (debugging)
+cpu_ticks: u64, // 10 ms timer ticks charged while running on a CPU
 
 pub var procs: [param.n_proc]Self = @splat(.{
     .lock = undefined,
@@ -76,6 +77,7 @@ pub var procs: [param.n_proc]Self = @splat(.{
     .opened_files = @splat(null),
     .cwd = null,
     .name = @splat(0),
+    .cpu_ticks = 0,
 });
 
 var init_proc: *Self = undefined;
@@ -234,6 +236,7 @@ fn free(self: *Self) void {
     self.chan_addr = 0;
     self.killed = false;
     self.exit_state = 0;
+    self.cpu_ticks = 0;
     self.state = .unused;
 }
 
@@ -355,6 +358,7 @@ pub fn fork() !u32 {
 
         // Copy saved user register.
         new_proc.trap_frame.?.* = proc.trap_frame.?.*;
+        new_proc.cpu_ticks = 0;
 
         // Cause fork to return 0 in the child.
         new_proc.trap_frame.?.a0 = 0;
@@ -660,4 +664,50 @@ pub fn dump() void {
             .{ proc.pid, @tagName(proc.state), &proc.name },
         ) catch unreachable;
     }
+}
+
+
+/// Table entry reported to user space by the procinfo() syscall.
+pub const ProcInfo = extern struct {
+    pid: u32,
+    ppid: u32,
+    state: u32, // matches the C PS_* constants (ProcState enum order)
+    pad: u32,
+    size: u64,
+    cpu_ticks: u64,
+    name: [16]u8,
+};
+
+pub fn chargeCpuTick(self: *Self) void {
+    _ = @atomicRmw(u64, &self.cpu_ticks, .Add, 1, .monotonic);
+}
+
+/// Snapshot the process table.  Returns the number of live entries (unused
+/// slots excluded) and fills up to out.len entries.
+pub fn collectInfo(out: []ProcInfo) usize {
+    var total: usize = 0;
+    for (&procs) |*proc| {
+        proc.lock.acquire();
+        defer proc.lock.release();
+
+        if (proc.state == .unused) continue;
+        total += 1;
+        if (total > out.len) continue;
+
+        const idx = total - 1;
+        const parent_pid: u32 = if (proc.parent) |par| par.pid else 0;
+        var name_buf: [16]u8 = @splat(0);
+        const name_len = mem.indexOfScalar(u8, &proc.name, 0) orelse proc.name.len;
+        @memcpy(name_buf[0..@min(name_len, name_buf.len)], proc.name[0..@min(name_len, name_buf.len)]);
+        out[idx] = .{
+            .pid = proc.pid,
+            .ppid = parent_pid,
+            .state = @intFromEnum(proc.state),
+            .pad = 0,
+            .size = proc.size,
+            .cpu_ticks = @atomicLoad(u64, &proc.cpu_ticks, .monotonic),
+            .name = name_buf,
+        };
+    }
+    return total;
 }

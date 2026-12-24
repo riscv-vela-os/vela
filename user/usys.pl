@@ -41,4 +41,7 @@ entry("bind");
 entry("listen");
 entry("accept");
 entry("poll");
+entry("meminfo");
+entry("procinfo");
+entry("fsinfo");
 

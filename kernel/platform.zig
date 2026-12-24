@@ -49,10 +49,16 @@ pub const use_ramdisk = platform == .duo256 or platform == .@"qemu-ramdisk";
 pub const use_virtio_disk = !use_ramdisk;
 
 /// QEMU's virt machine has a virtio-mmio net device.  On the Duo we use the
-/// DWC2 USB gadget controller with RNDIS instead.
+/// DWC2 USB gadget controller (CDC-NCM by default, RNDIS optional).
 pub const use_virtio_net = !is_duo;
 
-/// DWC2 USB device controller + RNDIS gadget on the SG2002.
+/// USB network function used by the DWC2 gadget.  Official Milk-V Duo images
+/// since V1.1.2 use CDC-NCM; RNDIS remains available with
+/// `-Dduo-usb-net=rndis` for hosts/drivers that prefer it.
+pub const DuoUsbNet = enum { ncm, rndis };
+pub const duo_usb_net: DuoUsbNet = std.meta.stringToEnum(DuoUsbNet, build_options.duo_usb_net) orelse .ncm;
+
+/// DWC2 USB device controller + CDC-NCM/RNDIS gadget on the SG2002.
 pub const use_dwc2_rndis = is_duo;
 
 /// Kernel link / load address.  On S-mode builds the kernel starts at
@@ -136,7 +142,7 @@ pub const rst_base: u64 = 0x03003000;
 // Network defaults
 // ---------------------------------------------------------------------------
 
-pub const net_ip: [4]u8 = if (is_duo) .{ 192, 168, 42, 129 } else .{ 10, 0, 2, 15 };
+pub const net_ip: [4]u8 = if (is_duo) .{ 192, 168, 42, 1 } else .{ 10, 0, 2, 15 };
 pub const net_mask: [4]u8 = if (is_duo) .{ 255, 255, 255, 0 } else .{ 255, 255, 255, 0 };
 pub const net_gw: [4]u8 = if (is_duo) .{ 192, 168, 42, 1 } else .{ 10, 0, 2, 2 };
 /// Locally administered MAC used when the NIC does not provide one.

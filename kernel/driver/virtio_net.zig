@@ -2,7 +2,7 @@
 //!
 //! The driver is deliberately polled from the 10 ms timer tick: this keeps it
 //! tiny, avoids any PLIC configuration, and gives exactly the same structure
-//! as the polled DWC2/RNDIS gadget used on the Duo 256.
+//! as the polled DWC2 NCM/RNDIS gadget used on the Duo 256.
 
 const std = @import("std");
 

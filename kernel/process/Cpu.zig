@@ -29,3 +29,14 @@ pub fn id() u64 {
 pub fn current() *Self {
     return &cpus[Self.id()];
 }
+
+var online_count: u32 = 0;
+
+/// Called once per hardware thread when it enters the scheduler setup.
+pub fn registerOnline() void {
+    _ = @atomicRmw(u32, &online_count, .Add, 1, .monotonic);
+}
+
+pub fn onlineCount() u32 {
+    return @atomicLoad(u32, &online_count, .monotonic);
+}

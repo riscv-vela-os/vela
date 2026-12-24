@@ -244,7 +244,7 @@ pub fn main() !void {
     if (c.bind(srv, &addr, @sizeOf(SockAddrIn)) != 0) return error.BindFailed;
     if (c.listen(srv, 8) != 0) return error.ListenFailed;
 
-    std.debug.print("ssh-host-test listening on 127.0.0.1:{d} (user root, password xv6)\n", .{port});
+    std.debug.print("ssh-host-test listening on 127.0.0.1:{d} (user root, password milkv)\n", .{port});
 
     while (true) {
         const conn = c.accept(srv, null, null);
@@ -259,7 +259,7 @@ pub fn main() !void {
         }
         if (pid == 0) {
             _ = c.close(srv);
-            server.run(conn, "xv6");
+            server.run(conn, "milkv");
             _ = c.close(conn);
             c._exit(0);
         }

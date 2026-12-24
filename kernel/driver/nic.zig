@@ -1,4 +1,4 @@
-//! Network interface dispatch.  QEMU virtio-net on qemu/qemu-sbi, DWC2 RNDIS
+//! Network interface dispatch.  QEMU virtio-net on qemu/qemu-sbi, DWC2 NCM/RNDIS
 //! gadget on the Duo 256.
 
 const platform = @import("../platform.zig");

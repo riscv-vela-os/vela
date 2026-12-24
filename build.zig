@@ -48,6 +48,18 @@ const user_progs = [_][]const u8{
     "grind",
     "wc",
     "zombie",
+    "ps",
+    "top",
+    "free",
+    "df",
+    "uname",
+    "uptime",
+    "sleep",
+    "clear",
+    "whoami",
+    "hostname",
+    "touch",
+    "cp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -88,6 +100,14 @@ pub fn build(b: *std.Build) void {
         "Path to OpenSBI fw_dynamic.bin for S-mode QEMU platforms",
     ) orelse "/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin";
     const qemu_exe = b.option([]const u8, "qemu", "QEMU executable for riscv64") orelse "qemu-system-riscv64";
+    const duo_usb_net = b.option(
+        []const u8,
+        "duo-usb-net",
+        "Duo USB gadget network function: ncm (default, official V1.1.2+) or rndis",
+    ) orelse "ncm";
+    if (!std.mem.eql(u8, duo_usb_net, "ncm") and !std.mem.eql(u8, duo_usb_net, "rndis")) {
+        std.debug.panic("unknown duo-usb-net '{s}' (expected ncm or rndis)", .{duo_usb_net});
+    }
 
     // Generate the kernel linker script for the selected load address.
     const kernel_ld = b.fmt(
@@ -237,11 +257,9 @@ pub fn build(b: *std.Build) void {
         .flags = &cflags,
     });
 
-    const gen_usys_s_cmd = b.addSystemCommand(&[_][]const u8{
-        "perl",
-        "user/usys.pl",
-    });
+    const gen_usys_s_cmd = b.addSystemCommand(&[_][]const u8{"perl"});
     gen_usys_s_cmd.setCwd(b.path("."));
+    gen_usys_s_cmd.addFileArg(b.path("user/usys.pl"));
     ulib_module.addCSourceFile(.{
         .file = gen_usys_s_cmd.captureStdOut(.{}),
         .language = .assembly_with_preprocessor,
@@ -415,6 +433,7 @@ pub fn build(b: *std.Build) void {
     const kernel_build_options = b.addOptions();
     kernel_build_options.addOption([]const u8, "log_level", chosen_log_level);
     kernel_build_options.addOption([]const u8, "platform", platform);
+    kernel_build_options.addOption([]const u8, "duo_usb_net", duo_usb_net);
     kernel_module.addOptions("build_options", kernel_build_options);
 
     var kernel_bin_path: std.Build.LazyPath = undefined;
@@ -501,6 +520,15 @@ pub fn build(b: *std.Build) void {
             mkimg.addFileArg(kernel_bin_path);
             const image_file = mkimg.addOutputFileArg("Image");
 
+            // Official Duo 256M U-Boot flow: FIT image `boot.sd` loaded from
+            // the FAT boot partition by `sdboot`/`bootm`.
+            const mkfit = b.addSystemCommand(&.{"python3"});
+            mkfit.addFileArg(b.path("tools/mkimage_riscv.py"));
+            mkfit.addArg("fit");
+            mkfit.addFileArg(image_file);
+            mkfit.addFileArg(b.path("tools/duo256m.dtb"));
+            const fit_file = mkfit.addOutputFileArg("boot.sd");
+
             const mkimg_scr = b.addSystemCommand(&.{"python3"});
             mkimg_scr.addFileArg(b.path("tools/mkimage_riscv.py"));
             mkimg_scr.addArg("bootscr");
@@ -509,11 +537,16 @@ pub fn build(b: *std.Build) void {
 
             const install_image = b.addInstallFileWithDir(image_file, .{ .custom = "duo" }, "Image");
             const install_elf = b.addInstallFileWithDir(kernel_bin_path, .{ .custom = "duo" }, "kernel.elf");
+            const install_fit = b.addInstallFileWithDir(fit_file, .{ .custom = "duo" }, "boot.sd");
+            const mode_name = if (std.mem.eql(u8, duo_usb_net, "rndis")) "rndis" else "ncm";
+            const install_fit_named = b.addInstallFileWithDir(fit_file, .{ .custom = "duo" }, b.fmt("boot-{s}.sd", .{mode_name}));
             const install_scr = b.addInstallFileWithDir(scr_file, .{ .custom = "duo" }, "boot.scr");
 
-            const duo_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (Image, boot.scr, kernel.elf)");
+            const duo_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (boot.sd, Image, boot.scr, kernel.elf)");
             duo_step.dependOn(&install_image.step);
             duo_step.dependOn(&install_elf.step);
+            duo_step.dependOn(&install_fit.step);
+            duo_step.dependOn(&install_fit_named.step);
             duo_step.dependOn(&install_scr.step);
             duo_step.dependOn(build_kernel_step);
         } else {

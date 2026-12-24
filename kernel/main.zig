@@ -41,6 +41,7 @@ pub fn main() callconv(.c) void {
 
         log.info("Hardware thread {d} started", .{cpu_id});
 
+        Cpu.registerOnline();
         @atomicStore(
             bool,
             &started,
@@ -56,6 +57,7 @@ pub fn main() callconv(.c) void {
         vm.kvm.initHardwareThread();
         trap.initHardwareThread();
         plic.initHardwareThread();
+        Cpu.registerOnline();
         log.info("Hardware thread {d} started", .{cpu_id});
     }
 

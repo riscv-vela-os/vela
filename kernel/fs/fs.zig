@@ -1,3 +1,4 @@
+const std = @import("std");
 const SleepLock = @import("../lock/SleepLock.zig");
 const param = @import("../param.zig");
 const assert = @import("../diag.zig").assert;
@@ -118,3 +119,61 @@ pub const block = struct {
         journal.write(buffer);
     }
 };
+
+/// File-system usage information for the fsinfo() syscall.
+pub const FsInfo = extern struct {
+    total_blocks: u64,
+    free_blocks: u64,
+    block_size: u64,
+    total_inodes: u32,
+    free_inodes: u32,
+    pad: u32,
+};
+
+/// Count free data blocks (from the on-disk bitmap) and free inodes (zeroed
+/// inode slots).  This walks the bitmap through the block cache; it is a
+/// read-only inspection used by `df`, so no journal transaction is needed.
+pub fn info() FsInfo {
+    const sb = &super_block;
+    var free_blocks: u64 = 0;
+
+    var base: u32 = 0;
+    while (base < sb.size) : (base += bitmap_bits_per_block) {
+        const buffer = Buffer.readFrom(param.root_dev, sb.getBitmapBlockNo(base));
+        defer buffer.release();
+
+        var i: u32 = 0;
+        while (i < bitmap_bits_per_block and base + i < sb.size) : (i += 1) {
+            const mask: u8 = @as(u8, 1) << @intCast(i % 8);
+            if (buffer.data[i / 8] & mask == 0) free_blocks += 1;
+        }
+    }
+
+    var free_inodes: u32 = 0;
+    var cur_block: u32 = 0xffffffff;
+    var buf: ?*Buffer = null;
+    defer if (buf) |b| b.release();
+
+    var inum: u32 = 1;
+    while (inum < sb.n_inodes) : (inum += 1) {
+        const blockno = sb.getInodeBlockNo(inum);
+        if (blockno != cur_block) {
+            if (buf) |b| b.release();
+            buf = Buffer.readFrom(param.root_dev, blockno);
+            cur_block = blockno;
+        }
+        const off = (inum % inodes_per_block) * @sizeOf(DiskInode);
+        const bytes: [*]const u8 = buf.?.data[off..].ptr;
+        const typ = std.mem.readInt(u16, bytes[0..2], .little);
+        if (typ == 0) free_inodes += 1;
+    }
+
+    return .{
+        .total_blocks = sb.size,
+        .free_blocks = free_blocks,
+        .block_size = block_size,
+        .total_inodes = sb.n_inodes,
+        .free_inodes = free_inodes,
+        .pad = 0,
+    };
+}

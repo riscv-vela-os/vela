@@ -60,7 +60,7 @@ cleanup() {
   rm -f "$ASKPASS"
 }
 trap cleanup EXIT
-printf '#!/bin/sh\necho xv6\n' > "$ASKPASS"
+printf '#!/bin/sh\necho milkv\n' > "$ASKPASS"
 chmod +x "$ASKPASS"
 
 "$QEMU" "${ARGS[@]}" < /dev/null > "$LOG" 2>&1 &
@@ -96,7 +96,7 @@ echo "$out" | grep -q 'sshd'
 echo "   exec OK"
 
 # QEMU's slirp hostfwd needs a moment to recycle its guest-side TCP port after
-# a forwarded connection closes; real RNDIS clients do not go through slirp.
+# a forwarded connection closes; real USB-NIC clients do not go through slirp.
 sleep 0.5
 echo "== test 2: interactive pty request + exit builtin =="
 out="$(printf 'echo PTY_LINE_OK\nls | grep sshd\nexit\n' | run_ssh -tt root@127.0.0.1)"
@@ -109,5 +109,25 @@ echo "== test 3: sequential second connection =="
 out="$(run_ssh root@127.0.0.1 'echo SECOND_CONN_OK')"
 echo "$out" | grep -q 'SECOND_CONN_OK'
 echo "   second connection OK"
+
+sleep 0.5
+echo "== test 4: common commands =="
+out="$(run_ssh root@127.0.0.1 'echo INFO_START; ps; free; df; uname -a; uptime; top -n 1; echo INFO_DONE')"
+echo "$out" | grep -q 'INFO_START'
+echo "$out" | grep -q 'INFO_DONE'
+echo "$out" | grep -q 'PID  PPID STATE'
+echo "$out" | grep -q 'Mem:'
+echo "$out" | grep -q '1K-blocks'
+echo "$out" | grep -q 'riscv64'
+echo "$out" | grep -q 'xv6-zig top'
+echo "   ps/free/df/uname/uptime/top OK"
+
+sleep 0.5
+echo "== test 5: shell builtins and cwd tracking =="
+out="$(printf 'pwd\nmkdir d\ncd d\npwd\ncd -\npwd\nhistory\nexit\n' | run_ssh -tt root@127.0.0.1)"
+echo "$out" | grep -q 'root@xv6:/d#'
+echo "$out" | grep -q '/d'
+echo "$out" | grep -q 'history'
+echo "   pwd/cd/history/prompt OK"
 
 echo "ALL QEMU/SSH TESTS PASSED (platform=$PLATFORM)"

@@ -1,19 +1,25 @@
 //! SG2002 / Milk-V Duo 256M USB device controller (Synopsys DWC2) running a
-//! CDC-ACM + RNDIS Ethernet gadget in FIFO (slave) mode.
+//! CDC-NCM (default, matching official Milk-V images since V1.1.2) or
+//! CDC-ACM + RNDIS (`-Dduo-usb-net=rndis`) Ethernet gadget in FIFO (slave)
+//! mode.
 //!
 //! The driver is polled from the 10 ms timer tick: no USB interrupts or DMA
 //! are used.  It exposes the same tiny interface as virtio-net:
 //!   init(), poll(callback), tx(ethernet_frame), getMac()
 //!
-//! Status: implemented against the DWC2 4.20a register model and the Linux
-//! g_ether/f_rndis descriptors.  It has not been exercised on physical Duo
-//! 256M hardware in this repository's CI; see docs/DUO256.md.
+//! Status: implemented against the DWC2 4.20a register model, the Linux
+//! f_ncm/cdc_ncm and g_ether/f_rndis descriptors and protocol helpers.  The
+//! NCM/RNDIS helpers are host unit-tested; the DWC2 register path has not
+//! been exercised on physical Duo 256M hardware; see docs/DUO256.md.
 
 const std = @import("std");
 
 const memlayout = @import("../memlayout.zig");
+const ncm = @import("../net/ncm.zig");
 const platform = @import("../platform.zig");
 const rndis = @import("../net/rndis.zig");
+
+const usb_ncm = platform.duo_usb_net == .ncm;
 
 const log = std.log.scoped(.dwc2);
 
@@ -220,6 +226,14 @@ var rndis_resp: [rndis.max_control_response]u8 = undefined;
 var rndis_resp_len: usize = 0;
 var rndis_resp_ready: bool = false;
 
+// NCM (CDC-NCM) state
+const ntb_in_max_default: u32 = 4096;
+var ncm_alt: u8 = 0;
+var ncm_seq: u16 = 0;
+var ntb_in_size: u32 = ntb_in_max_default;
+var max_datagram_size: u16 = 1514;
+var ncm_packet_filter: u16 = 0;
+
 // Bulk OUT (host -> device)
 var bulk_out_buf: [max_bulk_out]u8 = undefined;
 var bulk_out_len: usize = 0;
@@ -378,13 +392,6 @@ const qualifier_descriptor = [10]u8{
 };
 
 fn buildStringDescriptor(index: u8, out: []u8) ?usize {
-    const text: []const u8 = switch (index) {
-        0 => "", // handled separately
-        1 => "xv6-zig",
-        2 => "xv6-zig RNDIS",
-        3 => "0001",
-        else => return null,
-    };
     if (index == 0) {
         out[0] = 4;
         out[1] = 0x03;
@@ -392,6 +399,28 @@ fn buildStringDescriptor(index: u8, out: []u8) ?usize {
         out[3] = 0x04;
         return 4;
     }
+    if (index == 4) {
+        // NCM Ethernet Networking functional descriptor: iMACAddress points
+        // at a string containing the 12 uppercase hex digits of the MAC.
+        const hex = "0123456789ABCDEF";
+        const n = 12;
+        if (2 + n * 2 > out.len) return null;
+        out[0] = @intCast(2 + n * 2);
+        out[1] = 0x03;
+        for (platform.net_mac, 0..) |b, i| {
+            out[2 + i * 4] = hex[b >> 4];
+            out[3 + i * 4] = 0;
+            out[4 + i * 4] = hex[b & 0xf];
+            out[5 + i * 4] = 0;
+        }
+        return 2 + n * 2;
+    }
+    const text: []const u8 = switch (index) {
+        1 => "xv6-zig",
+        2 => if (usb_ncm) "xv6-zig NCM" else "xv6-zig RNDIS",
+        3 => "0001",
+        else => return null,
+    };
     const n = text.len;
     if (2 + n * 2 > out.len) return null;
     out[0] = @intCast(2 + n * 2);
@@ -417,6 +446,45 @@ fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
             pos.* += 2;
         }
     };
+
+    if (usb_ncm) {
+        // CDC-NCM configuration (94 bytes), matching Linux f_ncm descriptors:
+        // IAD (CDC/NCM) + control interface + header/union/ethernet/NCM
+        // functional descriptors + notify endpoint + data interface alt 0/1
+        // with bulk IN/OUT endpoints.
+        const total: u16 = 94;
+        append.bytes(out, &p, &.{ 9, 0x02 });
+        append.be16(out, &p, total);
+        append.bytes(out, &p, &.{ 2, 1, 0, 0x80, 0xFA });
+        // Interface association: CDC / NCM (0x0D) / none
+        append.bytes(out, &p, &.{ 8, 0x0B, 0, 2, 0x02, 0x0D, 0x00, 0 });
+        // Communication interface: CDC / NCM / none, 1 interrupt IN endpoint
+        append.bytes(out, &p, &.{ 9, 0x04, 0, 0, 1, 0x02, 0x0D, 0x00, 0 });
+        // Header functional descriptor (CDC 1.10)
+        append.bytes(out, &p, &.{ 5, 0x24, 0x00, 0x10, 0x01 });
+        // Union functional descriptor: master 0, slave 1
+        append.bytes(out, &p, &.{ 5, 0x24, 0x06, 0x00, 0x01 });
+        // Ethernet Networking functional descriptor: iMACAddress=4, no
+        // statistics, wMaxSegmentSize=1514, no multicast/power filters.
+        append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEE, 0x05, 0, 0, 0 });
+        // NCM functional descriptor: NCM 1.00, capabilities = ETH_FILTER
+        append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x01 });
+        // Interrupt IN notification endpoint (16-byte max packet, 32 ms)
+        append.bytes(out, &p, &.{ 7, 0x05, 0x81, 0x03, 16, 0, 9 });
+        // Data interface alternate setting 0 (no endpoints)
+        append.bytes(out, &p, &.{ 9, 0x04, 1, 0, 0, 0x0A, 0x00, 0x01, 0 });
+        // Data interface alternate setting 1 (two bulk endpoints)
+        append.bytes(out, &p, &.{ 9, 0x04, 1, 1, 2, 0x0A, 0x00, 0x01, 0 });
+        // Bulk IN (EP2 IN)
+        append.bytes(out, &p, &.{ 7, 0x05, 0x82, 0x02 });
+        append.be16(out, &p, mps);
+        append.bytes(out, &p, &.{0});
+        // Bulk OUT (EP2 OUT)
+        append.bytes(out, &p, &.{ 7, 0x05, 0x02, 0x02 });
+        append.be16(out, &p, mps);
+        append.bytes(out, &p, &.{0});
+        return p;
+    }
 
     const total: u16 = 75;
     // Configuration descriptor
@@ -511,10 +579,82 @@ fn handleRndisControlCommand() void {
 }
 
 fn handleControlOutComplete() void {
-    if (ctrl_is_class and ctrl_request == 0x00) {
-        handleRndisControlCommand();
+    if (ctrl_is_class) {
+        if (usb_ncm) {
+            // NCM SetNtbInputSize (4 bytes) / SetMaxDatagramSize (2 bytes)
+            if (ctrl_request == 0x86 and ctrl_len >= 4) {
+                const v = std.mem.readInt(u32, ctrl_buf[0..4], .little);
+                if (v >= 2048 and v <= ntb_in_max_default) ntb_in_size = v;
+            } else if (ctrl_request == 0x88 and ctrl_len >= 2) {
+                const v = std.mem.readInt(u16, ctrl_buf[0..2], .little);
+                if (v >= 64 and v <= ncm.max_frame_len) max_datagram_size = v;
+            }
+        } else if (ctrl_request == 0x00) {
+            handleRndisControlCommand();
+        }
     }
     ep0StatusIn();
+}
+
+fn ncmBuildNtbParameters(out: []u8) usize {
+    @memset(out[0..28], 0);
+    std.mem.writeInt(u16, out[0..2], 28, .little); // wLength
+    std.mem.writeInt(u16, out[2..4], 0x0001, .little); // NTB16 only
+    std.mem.writeInt(u32, out[4..8], ntb_in_max_default, .little); // dwNtbInMaxSize
+    std.mem.writeInt(u16, out[8..10], 4, .little); // wNdpInDivisor
+    std.mem.writeInt(u16, out[10..12], 0, .little); // wNdpInPayloadRemainder
+    std.mem.writeInt(u16, out[12..14], 4, .little); // wNdpInAlignment
+    std.mem.writeInt(u16, out[14..16], 0, .little); // wPadding1
+    std.mem.writeInt(u32, out[16..20], max_bulk_out, .little); // dwNtbOutMaxSize
+    std.mem.writeInt(u16, out[20..22], 4, .little); // wNdpOutDivisor
+    std.mem.writeInt(u16, out[22..24], 0, .little); // wNdpOutPayloadRemainder
+    std.mem.writeInt(u16, out[24..26], 4, .little); // wNdpOutAlignment
+    std.mem.writeInt(u16, out[26..28], 1, .little); // wNtbOutMaxDatagrams
+    return 28;
+}
+
+fn ncmControlIn(req: u8, wlength: u16, handled: *bool) void {
+    switch (req) {
+        0x80 => { // GET_NTB_PARAMETERS
+            ctrl_len = ncmBuildNtbParameters(ctrl_buf[0..]);
+        },
+        0x83 => { // GET_NTB_FORMAT: 0 = NTB16
+            std.mem.writeInt(u16, ctrl_buf[0..2], 0, .little);
+            ctrl_len = 2;
+        },
+        0x85 => { // GET_NTB_INPUT_SIZE
+            std.mem.writeInt(u32, ctrl_buf[0..4], ntb_in_size, .little);
+            ctrl_len = 4;
+        },
+        0x87 => { // GET_MAX_DATAGRAM_SIZE
+            std.mem.writeInt(u16, ctrl_buf[0..2], max_datagram_size, .little);
+            ctrl_len = 2;
+        },
+        0x89 => { // GET_CRC_MODE: 0 = no CRC
+            std.mem.writeInt(u16, ctrl_buf[0..2], 0, .little);
+            ctrl_len = 2;
+        },
+        else => {
+            handled.* = false;
+        },
+    }
+    _ = wlength;
+}
+
+fn ncmControlOutNoData(req: u8, wvalue: u16) bool {
+    switch (req) {
+        0x21 => { // SET_ETHERNET_PACKET_FILTER
+            ncm_packet_filter = wvalue;
+            return true;
+        },
+        0x84 => { // SET_NTB_FORMAT: only NTB16
+            return wvalue == 0;
+        },
+        0x8A => { // SET_CRC_MODE: only no CRC
+            return wvalue == 0;
+        },
+        else => return false,
+    }
 }
 
 fn handleSetup() void {
@@ -582,13 +722,15 @@ fn handleSetup() void {
                     ctrl_len = 2;
                 },
                 10 => { // GET_INTERFACE
-                    ctrl_buf[0] = 0;
+                    ctrl_buf[0] = if (usb_ncm and windex == 1) ncm_alt else 0;
                     ctrl_len = 1;
                 },
                 else => handled = false,
             }
         } else if (req_type == class) {
-            if (req == 0x01) { // GET_ENCAPSULATED_RESPONSE
+            if (usb_ncm) {
+                ncmControlIn(req, wlength, &handled);
+            } else if (req == 0x01) { // RNDIS GET_ENCAPSULATED_RESPONSE
                 if (rndis_resp_ready) {
                     const n = @min(@min(rndis_resp_len, @as(usize, wlength)), ctrl_buf.len);
                     @memcpy(ctrl_buf[0..n], rndis_resp[0..n]);
@@ -631,6 +773,25 @@ fn handleSetup() void {
                 ep0StatusIn();
             },
             10 => { // SET_INTERFACE
+                if (usb_ncm) {
+                    const intf: u8 = @truncate(windex);
+                    const alt: u8 = @truncate(wvalue);
+                    if (intf == 1) {
+                        if (alt > 1) {
+                            ep0Stall();
+                            return;
+                        }
+                        ncm_alt = alt;
+                        if (alt == 1) {
+                            configureDataEndpoints();
+                        } else {
+                            disableDataEndpoints();
+                        }
+                    } else if (intf == 0 and alt != 0) {
+                        ep0Stall();
+                        return;
+                    }
+                }
                 ep0StatusIn();
             },
             else => ep0Stall(),
@@ -641,8 +802,13 @@ fn handleSetup() void {
     if (req_type == class) {
         ctrl_is_class = true;
         if (!dir_in and wlength > 0) {
-            // Control write with data stage (e.g. SEND_ENCAPSULATED_COMMAND).
-            ctrl_is_rndis = (req == 0x00);
+            if (usb_ncm and req != 0x86 and req != 0x88) {
+                ep0Stall();
+                return;
+            }
+            // Control write with data stage (e.g. SEND_ENCAPSULATED_COMMAND,
+            // NCM SetNtbInputSize).
+            ctrl_is_rndis = (!usb_ncm and req == 0x00);
             const want: usize = @min(@as(usize, wlength), ctrl_buf.len);
             ctrl_out_expected = want;
             ctrl_len = 0;
@@ -653,7 +819,11 @@ fn handleSetup() void {
             wr(DOEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
             ep0_state = .data_out;
         } else if (!dir_in) {
-            // Class request with no data (SET_CONTROL_LINE_STATE, packet filter...)
+            // Class request with no data (packet filter, NCM format/CRC...)
+            if (usb_ncm and !ncmControlOutNoData(req, wvalue)) {
+                ep0Stall();
+                return;
+            }
             ep0StatusIn();
         } else {
             ep0Stall();
@@ -661,7 +831,6 @@ fn handleSetup() void {
         return;
     }
 
-    _ = windex;
     ep0Stall();
 }
 
@@ -695,40 +864,95 @@ fn handleEp0OutDone() void {
 // Data endpoints
 // ---------------------------------------------------------------------------
 
+fn dataEndpointsActive() bool {
+    if (!configured) return false;
+    if (usb_ncm) return ncm_alt == 1;
+    return true;
+}
+
 fn armBulkOut() void {
-    if (!configured) return;
+    if (!dataEndpointsActive()) return;
     const size: u32 = max_bulk_out;
     const packets: u32 = (size + bulk_mps - 1) / bulk_mps;
     wr(DOEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(size));
     wr(DOEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_CNAK | DXEPCTL_EPENA);
 }
 
+fn disableEndpoint(ctl_off: u32) void {
+    var ctrl = rd(ctl_off);
+    if (ctrl & DXEPCTL_EPENA != 0) {
+        // Ask the core to stop the transfer, then clear the active bits the
+        // same way Linux's dwc2 gadget does.
+        wr(ctl_off, ctrl | DXEPCTL_EPDIS);
+        _ = waitRegClear(ctl_off, DXEPCTL_EPENA, 100000);
+        ctrl = rd(ctl_off);
+    }
+    ctrl &= ~(DXEPCTL_EPENA | DXEPCTL_USBACTEP);
+    ctrl |= DXEPCTL_SNAK;
+    wr(ctl_off, ctrl);
+}
+
+fn configureDataEndpoints() void {
+    if (!configured) return;
+    bulk_out_len = 0;
+    tx_active = false;
+    tx_count = 0;
+    tx_head = 0;
+    tx_tail = 0;
+    armBulkOut();
+    // EP2 IN bulk: activated by the first transmit.
+    wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_TXFNUM(2));
+}
+
+fn disableDataEndpoints() void {
+    tx_active = false;
+    tx_count = 0;
+    tx_head = 0;
+    tx_tail = 0;
+    bulk_out_len = 0;
+    disableEndpoint(DIEPCTL(2));
+    disableEndpoint(DOEPCTL(2));
+}
+
 fn applyConfiguration(cfg: u32) void {
     pending_config = 0;
+    const notify_mps: u32 = if (usb_ncm) 16 else 8;
     if (cfg == 1) {
         configured = true;
+        ncm_alt = 0;
+        if (usb_ncm) {
+            ncm_seq = 0;
+            ntb_in_size = ntb_in_max_default;
+            max_datagram_size = 1514;
+            ncm_packet_filter = 0;
+        }
         // EP1 IN: interrupt notification endpoint, parked in NAK.
-        wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(8) |
+        wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(notify_mps) |
             DXEPCTL_TXFNUM(1) | DXEPCTL_SNAK | DXEPCTL_EPENA);
-        // EP2 OUT bulk: start the first receive transfer.
-        bulk_out_len = 0;
-        armBulkOut();
-        // EP2 IN bulk: activated by the first transmit.
-        wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_TXFNUM(2));
-        tx_active = false;
+        if (usb_ncm) {
+            // CDC-NCM activates the bulk endpoints only when the host selects
+            // alternate setting 1 of the data interface (SET_INTERFACE).
+            disableDataEndpoints();
+        } else {
+            configureDataEndpoints();
+        }
     } else {
         configured = false;
-        wr(DIEPCTL(1), 0);
-        wr(DIEPCTL(2), 0);
-        wr(DOEPCTL(2), 0);
-        tx_active = false;
-        tx_count = 0;
-        tx_head = 0;
-        tx_tail = 0;
+        ncm_alt = 0;
+        disableEndpoint(DIEPCTL(1));
+        disableDataEndpoints();
     }
 }
 
 fn processBulkOut() void {
+    if (usb_ncm) {
+        var dgs: [8]ncm.Datagram = undefined;
+        const cnt = ncm.parse(bulk_out_buf[0..bulk_out_len], &dgs);
+        for (dgs[0..cnt]) |dg| {
+            if (rx_callback) |cb| cb(dg.data);
+        }
+        return;
+    }
     var off: usize = 0;
     var packets: usize = 0;
     while (off + 44 <= bulk_out_len and packets < 4) : (packets += 1) {
@@ -744,7 +968,10 @@ fn processBulkOut() void {
 
 fn handleBulkOutDone() void {
     wr(DOEPINT(2), rd(DOEPINT(2)));
-    if (!configured) return;
+    if (!dataEndpointsActive()) {
+        bulk_out_len = 0;
+        return;
+    }
     processBulkOut();
     bulk_out_len = 0;
     armBulkOut();
@@ -766,7 +993,7 @@ fn fillTxFifo() void {
 }
 
 fn startBulkTx() void {
-    if (tx_active or tx_count == 0 or !configured) return;
+    if (tx_active or tx_count == 0 or !dataEndpointsActive()) return;
     const slot = &txq[tx_head];
     tx_cur_len = slot.len;
     tx_cur_written = 0;
@@ -921,6 +1148,11 @@ fn handleBusReset() void {
     rndis_resp_ready = false;
     rndis.resetState();
     rndis.packet_filter = 0;
+    ncm_alt = 0;
+    ncm_seq = 0;
+    ntb_in_size = ntb_in_max_default;
+    max_datagram_size = 1514;
+    ncm_packet_filter = 0;
     flushFifos();
     // Re-arm EP0 for the first GET_DESCRIPTOR after reset.
     ep0ArmSetup();
@@ -1025,7 +1257,8 @@ pub fn init() void {
 
     coreInit();
     present = true;
-    log.info("DWC2 RNDIS gadget initialized (mac {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
+    log.info("DWC2 {s} gadget initialized (mac {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
+        if (usb_ncm) "NCM" else "RNDIS",
         platform.net_mac[0], platform.net_mac[1], platform.net_mac[2],
         platform.net_mac[3], platform.net_mac[4], platform.net_mac[5],
     });
@@ -1036,10 +1269,14 @@ pub fn getMac() ?[6]u8 {
 }
 
 pub fn tx(frame: []const u8) bool {
-    if (!platform.use_dwc2_rndis or !present or !configured) return false;
+    if (!platform.use_dwc2_rndis or !present or !dataEndpointsActive()) return false;
     if (tx_count >= tx_slots) return false;
     const slot = &txq[tx_tail];
-    const n = rndis.wrapFrame(frame, slot.data[0..]) orelse return false;
+    const n = if (usb_ncm) blk: {
+        const len = ncm.wrapFrame(frame, ncm_seq, slot.data[0..]) orelse return false;
+        ncm_seq +%= 1;
+        break :blk len;
+    } else rndis.wrapFrame(frame, slot.data[0..]) orelse return false;
     slot.len = n;
     tx_tail = (tx_tail + 1) % tx_slots;
     tx_count += 1;
@@ -1070,7 +1307,7 @@ pub fn poll(cb: *const fn (frame: []const u8) void) void {
     }
 
     handleRxFifo();
-    if (configured) {
+    if (dataEndpointsActive()) {
         pollBulkTx();
     }
 }

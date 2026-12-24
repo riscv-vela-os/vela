@@ -18,6 +18,8 @@ var lock: SpinLock = undefined;
 var free_list = struct {
     head: ?*FreeBlock,
 }{ .head = null };
+var total_pages: u64 = 0;
+var free_pages: u64 = 0;
 
 pub const Page = *align(4096) [4096]u8;
 pub const Error = error{OutOfMemory};
@@ -28,7 +30,10 @@ pub fn init() void {
         "Claiming memory from 0x{x} to 0x{x}",
         .{ @intFromPtr(end), memlayout.phy_stop },
     );
+    free_pages = 0;
     const n_pages_claimed = freeRange(@intFromPtr(end), memlayout.phy_stop);
+    total_pages = n_pages_claimed;
+    free_pages = n_pages_claimed;
     log.info("{d} pages claimed", .{n_pages_claimed});
     log.info("Page allocator initialized", .{});
 }
@@ -68,6 +73,7 @@ pub fn free(page: Page) void {
 
     free_block.next = free_list.head;
     free_list.head = free_block;
+    free_pages += 1;
 }
 
 /// Allocate one 4096-byte page of physical memory.
@@ -82,6 +88,7 @@ pub fn alloc() !Page {
         free_block = free_list.head;
         if (free_block) |fb| {
             free_list.head = fb.next;
+            free_pages -= 1;
         }
     }
 
@@ -93,4 +100,18 @@ pub fn alloc() !Page {
     }
 
     return Error.OutOfMemory;
+}
+
+
+pub const MemStats = struct {
+    total_pages: u64,
+    free_pages: u64,
+};
+
+/// Snapshot of the physical page allocator.  Counts are maintained under the
+/// allocator spinlock and are exact at the moment of the call.
+pub fn stats() MemStats {
+    lock.acquire();
+    defer lock.release();
+    return .{ .total_pages = total_pages, .free_pages = free_pages };
 }

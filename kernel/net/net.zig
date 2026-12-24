@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = std.builtin;
 
 const assert = @import("../diag.zig").assert;
+const dhcp = @import("dhcp.zig");
 const kmem = @import("../memory/kmem.zig");
 const nic = @import("../driver/nic.zig");
 const platform = @import("../platform.zig");
@@ -47,6 +48,7 @@ const accept_q_size = 4;
 
 const ip_proto_icmp: u8 = 1;
 const ip_proto_tcp: u8 = 6;
+const ip_proto_udp: u8 = 17;
 
 const tcp_fin: u8 = 0x01;
 const tcp_syn: u8 = 0x02;
@@ -202,6 +204,7 @@ var our_gw: [4]u8 = platform.net_gw;
 
 var frame_buf: [max_frame]u8 = undefined;
 var payload_tmp: [mss]u8 = undefined;
+var dhcp_out_buf: [600]u8 = undefined;
 var icmp_reply_buf: [max_frame]u8 = undefined;
 
 // Frames received from the NIC are first queued here, then processed after
@@ -730,7 +733,21 @@ fn ipInput(pkt: []const u8) void {
     @memcpy(&src_ip, pkt[12..16]);
     @memcpy(&dst_ip, pkt[16..20]);
 
-    if (!ipEq(our_ip, &dst_ip)) return;
+    // Accept unicast to us, limited broadcast (255.255.255.255) and the
+    // directed subnet broadcast.  DHCP clients use the broadcasts before they
+    // know their address.
+    var for_us = ipEq(our_ip, &dst_ip);
+    if (!for_us) {
+        var all_ones = true;
+        var subnet_bcast = true;
+        for (0..4) |i| {
+            if (dst_ip[i] != 255) all_ones = false;
+            const bc = our_ip[i] | ~our_mask[i];
+            if (dst_ip[i] != bc) subnet_bcast = false;
+        }
+        for_us = all_ones or subnet_bcast;
+    }
+    if (!for_us) return;
     // Do not accept packets with source 255.255.255.255 etc.
     if (src_ip[0] == 255) return;
 
@@ -739,6 +756,7 @@ fn ipInput(pkt: []const u8) void {
     switch (proto) {
         ip_proto_icmp => icmpInput(src_ip, payload),
         ip_proto_tcp => tcpInput(src_ip, payload),
+        ip_proto_udp => udpInput(src_ip, payload),
         else => {},
     }
 }
@@ -757,6 +775,84 @@ fn icmpInput(src_ip: [4]u8, pkt: []const u8) void {
     icmp_reply_buf[3] = 0;
     wr16(&icmp_reply_buf, 2, inetChecksum(icmp_reply_buf[0..len]));
     ipOutputSimple(ip_proto_icmp, src_ip, icmp_reply_buf[0..len]);
+}
+
+// ---------------------------------------------------------------------------
+// UDP / DHCP
+// ---------------------------------------------------------------------------
+
+fn udpChecksumValid(src_ip: [4]u8, dst_ip: [4]u8, udp_seg: []const u8) bool {
+    if (rd16(udp_seg, 6) == 0) return true; // checksum optional in IPv4 UDP
+    var sum: u32 = 0;
+    sum = cksumAdd(sum, &src_ip);
+    sum = cksumAdd(sum, &dst_ip);
+    sum += ip_proto_udp;
+    sum += @as(u32, @intCast(udp_seg.len));
+    sum = cksumAdd(sum, udp_seg);
+    return rawFold(sum) == 0xffff;
+}
+
+fn sendUdp(dst_ip: [4]u8, sport: u16, dport: u16, payload: []const u8) void {
+    const udp_len = 8 + payload.len;
+    const total = 14 + 20 + udp_len;
+    if (total > max_frame) return;
+
+    @memset(frame_buf[0..34], 0);
+    @memcpy(frame_buf[6..12], &our_mac);
+    wr16(frame_buf[0..], 12, 0x0800);
+
+    frame_buf[14] = 0x45;
+    frame_buf[15] = 0;
+    wr16(frame_buf[0..], 16, @intCast(20 + udp_len));
+    wr16(frame_buf[0..], 18, ip_id);
+    ip_id +%= 1;
+    wr16(frame_buf[0..], 20, 0x4000);
+    frame_buf[22] = 64;
+    frame_buf[23] = ip_proto_udp;
+    frame_buf[24] = 0;
+    frame_buf[25] = 0;
+    @memcpy(frame_buf[26..30], &our_ip);
+    @memcpy(frame_buf[30..34], &dst_ip);
+    wr16(frame_buf[0..], 24, inetChecksum(frame_buf[14..34]));
+
+    const u = frame_buf[34..total];
+    wr16(u, 0, sport);
+    wr16(u, 2, dport);
+    wr16(u, 4, @intCast(udp_len));
+    wr16(u, 6, 0);
+    @memcpy(u[8 .. 8 + payload.len], payload);
+
+    var sum: u32 = 0;
+    sum = cksumAdd(sum, &our_ip);
+    sum = cksumAdd(sum, &dst_ip);
+    sum += ip_proto_udp;
+    sum += @as(u32, @intCast(udp_len));
+    sum = cksumAdd(sum, u[0..udp_len]);
+    var csum: u16 = @truncate(~@as(u32, rawFold(sum)));
+    if (csum == 0) csum = 0xffff;
+    wr16(u, 6, csum);
+
+    ipTransmit(dst_ip, total);
+}
+
+fn udpInput(src_ip: [4]u8, seg: []const u8) void {
+    if (seg.len < 8) return;
+    const sport = rd16(seg, 0);
+    const dport = rd16(seg, 2);
+    const ulen: usize = rd16(seg, 4);
+    if (ulen < 8 or ulen > seg.len) return;
+    if (!udpChecksumValid(src_ip, our_ip, seg[0..ulen])) return;
+
+    if (dport == 67) {
+        // DHCP server: mirrors the official Milk-V usb0 dnsmasq setup
+        // (server 192.168.42.1, pool .2-.242, no router/DNS options).
+        log.debug("DHCP request from port {d}, {d} bytes", .{ sport, ulen - 8 });
+        const cfg = dhcp.Config{ .ip = our_ip, .mask = our_mask };
+        if (dhcp.handle(seg[8..ulen], cfg, &dhcp_out_buf)) |n| {
+            log.debug("DHCP reply {d} bytes", .{n});
+            sendUdp(.{ 255, 255, 255, 255 }, 67, 68, dhcp_out_buf[0..n]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

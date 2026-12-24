@@ -35,6 +35,42 @@ struct pollfd {
 };
 int poll(struct pollfd *, int, int);
 
+// system information (see kernel/sys/sysinfo.zig)
+struct meminfo {
+  unsigned long total_pages;
+  unsigned long free_pages;
+  unsigned long uptime_ticks;
+  unsigned int ncpu;
+  unsigned int nproc;
+  unsigned int pad;
+};
+struct procinfo {
+  int pid;
+  int ppid;
+  int state;
+  int pad;
+  unsigned long size;
+  unsigned long cpu_ticks;
+  char name[16];
+};
+struct fsinfo {
+  unsigned long total_blocks;
+  unsigned long free_blocks;
+  unsigned long block_size;
+  unsigned int total_inodes;
+  unsigned int free_inodes;
+  unsigned int pad;
+};
+#define PS_UNUSED 0
+#define PS_USED 1
+#define PS_SLEEPING 2
+#define PS_RUNNABLE 3
+#define PS_RUNNING 4
+#define PS_ZOMBIE 5
+int meminfo(struct meminfo *);
+int procinfo(struct procinfo *, int max);
+int fsinfo(struct fsinfo *);
+
 // ulib.c
 int stat(const char *, struct stat *);
 char *strcpy(char *, const char *);

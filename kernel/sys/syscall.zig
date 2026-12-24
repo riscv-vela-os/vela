@@ -7,6 +7,7 @@ const vm = @import("../memory/vm.zig");
 const param = @import("../param.zig");
 const Process = @import("../process/Process.zig");
 const sysfile = @import("sysfile.zig");
+const sysinfo = @import("sysinfo.zig");
 const sysnet = @import("sysnet.zig");
 const sysproc = @import("sysproc.zig");
 
@@ -138,6 +139,9 @@ pub const SyscallID = enum(u64) {
     listen = 24,
     accept = 25,
     poll = 26,
+    meminfo = 27,
+    procinfo = 28,
+    fsinfo = 29,
 };
 
 pub fn syscall() !void {
@@ -185,6 +189,9 @@ pub fn syscall() !void {
         .listen => sysnet.listen(),
         .accept => sysnet.accept(),
         .poll => sysnet.poll(),
+        .meminfo => sysinfo.meminfo(),
+        .procinfo => sysinfo.procinfo(),
+        .fsinfo => sysinfo.fsinfo(),
     };
     trap_frame.a0 = result catch |err| {
         log.debug(

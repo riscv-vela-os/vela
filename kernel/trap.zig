@@ -89,8 +89,11 @@ pub fn userTrap() callconv(.c) void {
 
     if (proc.isKilled()) Process.exit(-1);
 
-    // give up the CPU if this is a timer interrupt.
-    if (interrupt_source == .timer) Process.yield();
+    // Charge one 10 ms tick to the running process, then give up the CPU.
+    if (interrupt_source == .timer) {
+        proc.chargeCpuTick();
+        Process.yield();
+    }
 
     userTrapRet();
 }
@@ -196,7 +199,7 @@ fn clockIntr() void {
             if (platform.use_virtio_disk) disk.intr();
         }
         // Networking is always polled from the clock tick (virtio-net on
-        // QEMU, DWC2/RNDIS gadget on the Duo 256).
+        // QEMU, DWC2 NCM/RNDIS gadget on the Duo 256).
         net.poll();
     }
 

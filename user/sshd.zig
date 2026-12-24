@@ -1,14 +1,14 @@
 //! xv6-zig SSH server user program.
 //!
 //! Speaks SSH-2 over the kernel's TCP stack, authenticates `root` with the
-//! password `xv6` (see sshd_password), and attaches channel data to a shell
+//! password `milkv` (the official Milk-V default; see sshd_password), and attaches channel data to a shell
 //! process.  The protocol implementation lives in sshlib.zig and is shared
 //! with the native host test harness.
 
 const std = @import("std");
 const sshlib = @import("sshlib.zig");
 
-pub const sshd_password = "xv6";
+pub const sshd_password = "milkv";
 pub const sshd_user = "root";
 
 // ---------------------------------------------------------------------------
@@ -336,7 +336,7 @@ pub export fn main(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
         Xv6Sys.log("sshd: listen() failed", .{});
         sysExit(1);
     }
-    Xv6Sys.log("sshd: listening on port 22 (user root, password xv6)", .{});
+    Xv6Sys.log("sshd: listening on port 22 (user root, password milkv)", .{});
 
     while (true) {
         const conn = sysAccept(@intCast(listener));

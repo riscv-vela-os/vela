@@ -25,3 +25,6 @@
 #define SYS_listen 24
 #define SYS_accept 25
 #define SYS_poll 26
+#define SYS_meminfo 27
+#define SYS_procinfo 28
+#define SYS_fsinfo 29

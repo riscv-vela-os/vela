@@ -9,6 +9,8 @@ flat Image: a 64-byte header at 0x80200000 whose code0 is `jal zero, +64`,
 jumping over the header to the kernel payload.  BSS is materialised as zeros
 so U-Boot's flat copy leaves the kernel with a clean BSS.
 """
+import gzip
+import hashlib
 import struct
 import sys
 import time
@@ -67,6 +69,125 @@ def build_image(elf_path, out_path):
     print("mkimage_riscv: wrote %s (%d bytes, load 0x%x, entry 0x%x, end 0x%x)" % (
         out_path, image_size, IMAGE_LOAD_ADDR, ENTRY_ADDR, end))
 
+# ---------------------------------------------------------------------------
+# FIT image (U-Boot bootm) generation without external mkimage
+# ---------------------------------------------------------------------------
+
+class FdtBuilder:
+    def __init__(self):
+        self.struct = bytearray()
+        self.strings = bytearray()
+        self.str_off = {}
+
+    def _str(self, name):
+        if name not in self.str_off:
+            self.str_off[name] = len(self.strings)
+            self.strings += name.encode() + b"\0"
+        return self.str_off[name]
+
+    def begin(self, name):
+        self.struct += struct.pack(">I", 1)  # FDT_BEGIN_NODE
+        b = name.encode() + b"\0"
+        b += b"\0" * ((4 - len(b) % 4) % 4)
+        self.struct += b
+
+    def end(self):
+        self.struct += struct.pack(">I", 2)  # FDT_END_NODE
+
+    def prop(self, name, data):
+        self.struct += struct.pack(">III", 3, len(data), self._str(name))
+        self.struct += data
+        self.struct += b"\0" * ((4 - len(data) % 4) % 4)
+
+    def prop_str(self, name, value):
+        self.prop(name, value.encode() + b"\0")
+
+    def prop_u32(self, name, *values):
+        self.prop(name, b"".join(struct.pack(">I", v & 0xffffffff) for v in values))
+
+    def finish(self):
+        self.struct += struct.pack(">I", 9)  # FDT_END
+        # libfdt expects totalsize to include padding to a 4-byte boundary.
+        self.strings += b"\0" * ((4 - len(self.strings) % 4) % 4)
+        self.struct += b"\0" * ((4 - len(self.struct) % 4) % 4)
+        off_mem = 40
+        off_struct = 56  # 40-byte header + 16-byte empty memory reservation map
+        off_strings = off_struct + len(self.struct)
+        total = off_strings + len(self.strings)
+        hdr = struct.pack(">IIIIIIIIII",
+                          0xd00dfeed, total, off_struct, off_strings, off_mem,
+                          17, 16, 0, len(self.strings), len(self.struct))
+        return hdr + b"\0" * 16 + bytes(self.struct) + bytes(self.strings)
+
+
+def build_fit(image_path, dtb_path, out_path, config_name="config-sg2002_milkv_duo256m_musl_riscv64_sd"):
+    """Create a U-Boot FIT image (`boot.sd`) for the official Duo 256M flow.
+
+    Stock Duo 256M U-Boot (SDK v2) runs `sdboot`, loads `boot.sd` from the FAT
+    boot partition and calls `bootm` with the FIT configuration
+    `config-sg2002_milkv_duo256m_musl_riscv64_sd`.  The kernel is our flat
+    RISC-V Image (gzip-compressed) loaded at 0x80200000; its 64-byte header
+    jumps to _entry at 0x80200040.  The FDT is only required by U-Boot's
+    bootm plumbing (our kernel ignores it).
+    """
+    image = open(image_path, "rb").read()
+    dtb = open(dtb_path, "rb").read()
+    if dtb[:4] != b"\xd0\x0d\xfe\xed":
+        die("invalid device tree blob")
+    if image[:4] != b"\x6f\x00\x00\x04":
+        die("kernel Image does not start with the expected jump header")
+    image_gz = gzip.compress(image, compresslevel=9, mtime=0)
+    kernel_crc = zlib.crc32(image_gz) & 0xffffffff
+    fdt_hash = hashlib.sha256(dtb).digest()
+
+    f = FdtBuilder()
+    f.begin("")
+    f.prop_u32("timestamp", int(time.time()))
+    f.prop_str("description", "xv6-zig Milk-V Duo 256M FIT image")
+    f.prop_u32("#address-cells", 1)
+    f.begin("images")
+    f.begin("kernel-1")
+    f.prop_str("description", "xv6-zig kernel Image (gzip)")
+    f.prop("data", image_gz)
+    f.prop_str("type", "kernel")
+    f.prop_str("arch", "riscv")
+    f.prop_str("os", "linux")
+    f.prop_str("compression", "gzip")
+    f.prop_u32("load", 0x80200000)
+    f.prop_u32("entry", 0x80200000)
+    f.begin("hash-1")
+    f.prop_str("algo", "crc32")
+    f.prop("value", struct.pack(">I", kernel_crc))
+    f.end()
+    f.end()
+    f.begin("fdt-1")
+    f.prop_str("description", "Milk-V Duo 256M device tree")
+    f.prop("data", dtb)
+    f.prop_str("type", "flat_dt")
+    f.prop_str("arch", "riscv")
+    f.prop_str("compression", "none")
+    f.begin("hash-1")
+    f.prop_str("algo", "sha256")
+    f.prop("value", fdt_hash)
+    f.end()
+    f.end()
+    f.end()
+    f.begin("configurations")
+    f.prop_str("default", config_name)
+    f.begin(config_name)
+    f.prop_str("description", "boot xv6-zig from Milk-V Duo 256M SD boot partition")
+    f.prop_str("kernel", "kernel-1")
+    f.prop_str("fdt", "fdt-1")
+    f.end()
+    f.end()
+    f.end()
+    fit = f.finish()
+    with open(out_path, "wb") as fo:
+        fo.write(fit)
+    print("mkimage_riscv: wrote %s (%d bytes FIT; kernel gzip %d bytes from %d; config %s)" % (
+        out_path, len(fit), len(image_gz), len(image), config_name))
+
+
 def build_bootscr(cmd_path, out_path):
     script = open(cmd_path, "rb").read()
     # Legacy U-Boot image header (big-endian), type=script, comp=none,
@@ -90,12 +211,14 @@ def build_bootscr(cmd_path, out_path):
     print("mkimage_riscv: wrote %s (%d byte script)" % (out_path, size))
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        die("usage: mkimage_riscv.py image <kernel.elf> <Image> | bootscr <boot.cmd> <boot.scr>")
-    mode, src, dst = sys.argv[1:4]
-    if mode == "image":
-        build_image(src, dst)
-    elif mode == "bootscr":
-        build_bootscr(src, dst)
+    if len(sys.argv) < 4:
+        die("usage: mkimage_riscv.py image <kernel.elf> <Image> | bootscr <boot.cmd> <boot.scr> | fit <Image> <dtb> <boot.sd>")
+    mode = sys.argv[1]
+    if mode == "image" and len(sys.argv) == 4:
+        build_image(sys.argv[2], sys.argv[3])
+    elif mode == "bootscr" and len(sys.argv) == 4:
+        build_bootscr(sys.argv[2], sys.argv[3])
+    elif mode == "fit" and len(sys.argv) == 5:
+        build_fit(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
-        die("unknown mode " + mode)
+        die("unknown mode or wrong argument count: " + mode)

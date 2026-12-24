@@ -35,7 +35,7 @@
 | `use_sbi_timer` | false（Sstc `stimecmp`） | true | true | true |
 | `use_plic` | true（PLIC 中断） | false（轮询） | false（轮询） | false（轮询） |
 | `use_virtio_disk` | true | true | false（内嵌 ramdisk） | false（内嵌 ramdisk） |
-| `use_virtio_net` | true | true | true | false（DWC2 RNDIS） |
+| `use_virtio_net` | true | true | true | false（DWC2 NCM 默认 / RNDIS 可选） |
 | `kernel_base` | 0x80000000 | 0x80200000 | 0x80200000 | 0x80200000 |
 | `uart_base` | 0x10000000 | 0x10000000 | 0x10000000 | 0x04140000 |
 
@@ -60,6 +60,8 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 - 头部 `code0 = jal x0, +64`，`_entry` 位于 `0x80200040`；
 - `tools/mkimage_riscv.py image` 解析 ELF 的 PT_LOAD 段，把所有段（含 `.bss` 补零）拼成从 `0x80200000` 到最高 `paddr+p_memsz` 的连续镜像，并回填 `text_offset=0x200000`、`image_size`、version=2、`RISCV\0\0\0` 与 `RSC\x05`；
 - 结果 `zig-out/duo/Image` 约 8.9 MB（4 MiB 根文件系统 + 内核代码/数据/BSS），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
+- **官方启动流程 `boot.sd`（FIT）**：官方 Duo 256M U-Boot（SDK v2）的 `bootcmd=run sdboot` 从 FAT 分区加载 `boot.sd` 并用 `bootm` 启动，FIT 配置名为 `config-sg2002_milkv_duo256m_musl_riscv64_sd`。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成该 FIT：`kernel-1` 为 gzip 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希），`fdt-1` 为 `tools/duo256m.dtb`（官方 v2.0.1 `boot.sd` 提取的 DTB，sha256 哈希），根节点含 `timestamp`（U-Boot fit 工具要求）、`description` 与 `#address-cells`，`configurations` 中 `default` 指向上述配置名。`dumpimage -l` 可正常解析，解包内核/DTB 与原文件逐字节一致。
+- 为什么链接在 `0x80200000` 而不是 `0x80200040`（历史经验）：当前 Zig 0.17-dev 自带 LLD 在非页对齐基址 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（`driver.ramdisk.image` 被静默丢弃，内核缩到约 1.4 MB 且根文件系统失效）。因此使用对齐基址 + `KEEP(*(.image_header))` 占位，由 Python 脚本回填头部字段。
 - 注意：不能用 0x80200040 作为链接基址——在当前 Zig 0.17-dev/LLD 组合下，未页对齐的基址会触发链接器丢弃/错位大 `.rodata`（ramdisk 数据），`ReleaseSafe` 下内核会变成 1.4 MB 且无根文件系统。保持 0x80200000 对齐基址 + 预留头部是刻意设计。
 
 ### 2.4 内存布局
@@ -80,6 +82,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - `clockIntr`（仅 CPU0）：`ticks++`、唤醒 sleep 进程；在 `!use_plic` 平台轮询 `uart.poll()` 与 `virtio_disk.intr()`；所有平台都调用 `net.poll()` 推进网络；最后重装下一次定时器（Sstc 或 SBI）。
   - PLIC 平台（`qemu`）：UART/virtio-blk 通过 PLIC IRQ 异步处理；网络仍由 10 ms tick 轮询（virtio-net 中断未启用）。
 - 自旋锁在持锁期间关中断；`Process.sleep(chan, lock)` 将进程置为 sleeping 并释放锁，`wakeUp(chan)` 扫描进程表唤醒。网络栈依赖这一机制在 `socketRead`/`accept`/`socketWrite` 上阻塞。
+- 进程统计：每进程 `cpu_ticks` 在每次定时器中断时由 `chargeCpuTick()` 原子累加（10 ms 粒度）；`Cpu.onlineCount()` 记录已上线 CPU 数；`kmem` 维护 `total_pages/free_pages`（在分配器锁内更新）。`sysinfo.zig` 暴露 `meminfo/procinfo/fsinfo` 三个系统调用，`fs.info()` 扫描位图/inode 块统计空闲块与 inode。
 
 ## 4. 文件系统与设备
 
@@ -101,8 +104,8 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 
 - **Ethernet**：目的 MAC 为本机/广播/组播；类型 0x0806(ARP)、0x0800(IPv4)；短帧补零到 60 字节。
 - **ARP**：8 项缓存，60 s TTL；未解析/过期时缓存 1 个待发帧并广播 ARP 请求；从任意子网内 IPv4/ARP 帧学习源 MAC；收到对本机 IP 的 ARP 请求时回应。
-- **IPv4**：校验头校验和；仅接受目的地址为本机的包；不分片；协议 1(ICMP) 与 6(TCP)。
-- **ICMP**：回应 echo request（便于 `ping` 检查 RNDIS/网络连通性）。
+- **IPv4**：校验头校验和；接受目的地址为本机、受限广播 `255.255.255.255` 与子网广播（用于 DHCP）的包；不分片；协议 1(ICMP)、6(TCP) 与 17(UDP)。
+- **ICMP**：回应 echo request（便于 `ping` 检查 NCM/RNDIS 网络连通性）。
 - **TCP**（服务端子集）：
   - 状态：`closed/bound/listen/syn_rcvd/established/fin_wait_1/fin_wait_2/closing/close_wait/last_ack/time_wait`；
   - 三次握手：SYN 到监听端口时分配子 socket（`syn_rcvd`，ISN 由 tick 计数器生成），回复带 MSS=1400 选项的 SYN-ACK；收到第三段 ACK 后进入 `established` 并挂到监听者的 `accept_q` 唤醒 `accept`；
@@ -113,9 +116,14 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - 未知端口回 RST；校验和错误/长度非法包直接丢弃。
 - **socket 系统调用**：`socket/bind/listen/accept/poll` 见 README 表格。`poll` 采用 10 ms 粒度的轮询循环（通过 `sleepTicks(1)` 让出 CPU），检查 socket 可读/对端关闭或管道可读；因此 `sshd` 可以同时等待网络连接和 shell 输出管道而不需额外唤醒机制。
 
+- **UDP / DHCP 服务端**：
+  - IPv4 输入接受本机单播、受限广播 `255.255.255.255` 与子网广播；协议 17 交 `udpInput`，校验 IPv4 UDP 校验和（字段为 0 时按 RFC 768 跳过），解析长度后把目的端口 67 的负载交给 `dhcp.handle`，用 `sendUdp` 以源端口 67、目的端口 68、目的地址 `255.255.255.255` 广播回复。
+  - `dhcp.zig` 实现 BOOTP/DHCP：解析 op/htype/hlen/xid/flags/ciaddr/giaddr/chaddr 与 magic cookie，遍历 options 提取 53(消息类型)/50(请求 IP)/54(服务器标识)；`offerIp` 对客户端 MAC 做 FNV-1a 哈希映射到地址池 `[pool_first, pool_last]`（默认 `.2–.242`，避开板端 `.1`）；DISCOVER→OFFER(2)，REQUEST 校验 requested IP/server-id 后回 ACK(5) 或 NAK(6)，INFORM→ACK；回复含 option 53/54/1(掩码)/51(租期 3600s)/58(1800s)/59(3150s)/28(广播地址)/255(END)，按 BOOTP 最小 300 字节补齐，不下发 option 3/6，与官方 dnsmasq 配置一致。
+  - QEMU 平台同样启用 DHCP（服务器地址为 `10.0.2.15`）；slirp `hostfwd udp` 调试日志可观察到 DISCOVER 被解析并生成 300 字节 OFFER，但 slirp 不回传广播回复，端到端 DHCP 由主机在真实 CDC-NCM/RNDIS 链路上完成。
+
 ### 5.3 已知简化
 
-- 无 UDP、无 IP 分片、无乱序重组、无窗口缩放、无拥塞控制、无 TIME_WAIT 完整 2MSL（仅 2 s）；
+- 无 UDP socket API（UDP 仅用于内核 DHCP 服务器）、无 IP 分片、无乱序重组、无窗口缩放、无拥塞控制、无 TIME_WAIT 完整 2MSL（仅 2 s）；
 - 接收窗口固定为缓冲剩余空间（≤8192），处理纯 ACK 窗口更新；
 - `connect()` 未实现（仅服务端）；
 - 在 QEMU slirp hostfwd 下，上一连接刚结束时立即发起新连接（<0.5 s）可能遇到 slirp 自身转发延迟；测试脚本留有 0.5 s 间隔。
@@ -129,17 +137,22 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 - RX/TX 队列各 16 项；RX 预填 16 个 2 KiB 缓冲，轮询 used ring，取 `num_buffers==1` 的帧并把描述符放回 avail ring；TX 复用 16 个槽，发送时回收 used ring，`num_buffers=1`，队列满时返回 false。
 - 仅用于 QEMU 平台；`qemu-ramdisk` 同样使用该驱动。
 
-### 6.2 DWC2 + RNDIS（`driver/dwc2_rndis.zig`、`kernel/net/rndis.zig`）
+### 6.2 DWC2 + CDC-NCM / RNDIS（`driver/dwc2_rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/rndis.zig`）
 
-> 该驱动未在真实 Duo 256M 上验证。以下为实现依据与设计。
+> 该驱动未在真实 Duo 256M 上验证。以下为实现依据与设计。构建选项 `-Dduo-usb-net=ncm`（默认，对齐官方 V1.1.2+ CDC-NCM 标准）或 `rndis`（兼容旧固件/驱动）；默认板端 IP 为 `192.168.42.1` 并运行 DHCP 服务器。
+
+- **默认 CDC-NCM 模式**：
+  - 描述符（与 Linux `f_ncm` 对齐）：设备 `EF/02/01`；IAD `02/0D/00`；控制接口 `02/0D/00`，1 个中断 IN 端点 0x81（16 字节、bInterval 9）；功能描述符 Header(CDC 1.10)、Union(0→1)、Ethernet Networking（iMACAddress=字符串 4，`wMaxSegmentSize=1514`）、NCM（bcdNcmVersion 1.00，`bmNetworkCapabilities=ETH_FILTER`）；数据接口 class 0x0A protocol 0x01，altsetting 0 无端点、altsetting 1 为 Bulk IN 0x82 / Bulk OUT 0x02（高速 512、全速 64）；字符串 4 为 12 位 MAC 十六进制。
+  - 控制请求：`GET_NTB_PARAMETERS(0x80)` 返回 28 字节 NTB 参数（仅 NTB16，In/Out MaxSize 4096，NDP divisor=4/remainder=0/alignment=4，OutMaxDatagrams=1）；`GET_NTB_FORMAT(0x83)`/`SET_NTB_FORMAT(0x84)`（仅 NTB16=0）；`GET_NTB_INPUT_SIZE(0x85)`/`SET_NTB_INPUT_SIZE(0x86, OUT 4 字节)`；`GET_MAX_DATAGRAM_SIZE(0x87)`/`SET_MAX_DATAGRAM_SIZE(0x88, OUT 2 字节)`；`GET_CRC_MODE(0x89)`/`SET_CRC_MODE(0x8A)`（仅无 CRC=0）；`SET_ETHERNET_PACKET_FILTER(0x21)`；标准 `SET_INTERFACE` 切数据接口 alt 0/1 时才启用/停用 bulk 端点（`GET_INTERFACE` 返回当前 alt）。
+  - 数据路径（`ncm.zig`）：NTB16 无 CRC。发送时 `wrapFrame` 生成 12 字节 NTH16（signature `NCMH`、header len 12、sequence、block length、wNdpIndex=12）+ 16 字节 NDP16（signature `NCM0`、wLength 16、next=0、一条 datagram 项 + 零终止项）+ 28 字节偏移处的 Ethernet 帧，block 长度按 4 字节补齐；接收时 `parse` 读取 NTH16/NDP16（支持 NDP 位于数据前或数据后、多 datagram、多个 NDP 链），校验索引/长度并回调网络栈。Linux `cdc_ncm` 收到 OFFER/数据即通过 NCM 驱动正常交互。
 
 - 初始化：使能 USB 时钟门控（CLK_EN_1 bit28–31、CLK_EN_2 bit0）并选择 FPLL bypass（CLK_BYP_0 bit17/18）；通过复位控制器（`0x03003000`）对 RST_COMBO_PHY0(58) 与 RST_USB(11) 断言后释放；top syscon `0x48` 设置 `ID_OVERWRITE_EN|ID_OVERWRITE_MODE(device)` 并清 `VBUS_POWER`。
 - DWC2 核心：AHB 空闲等待 → 软复位 → 强制设备模式（GUSBCFG.FDMOD，TOUTCAL=7，按 GHWCFG4 选择 UTMI 8/16 位）→ GAHBCFG=0（FIFO/slave 模式，无 DMA、无中断）→ FIFO 划分（RX 1024 字、EP0 NP-TX 64 字、EP1 32 字、EP2 256 字）→ GDFIFOCFG/清中断/DAINTMSK=0 → DCFG=HS+EPMISCNT(1) → DCTL.SFTDISCON → 预置 EP0 SETUP 请求 → 清全局 NAK → 清 SFTDISCON 连接主机。
-- 端点与描述符（模仿 Linux `g_ether` RNDIS）：
+- **RNDIS 模式**（`-Dduo-usb-net=rndis`）：端点与描述符（模仿 Linux `g_ether` RNDIS）：
   - 设备类 `EF/02/01`（IAD），VID:PID `0525:A4A2`；
   - IAD（CDC/06/00）+ 控制接口（class 02/02/FF，1 个中断 IN 端点 EP1 0x81，8 字节）+ Header/CallMgmt/ACM/Union 功能描述符 + 数据接口（class 0A，2 个批量端点 EP2 IN 0x82 / EP2 OUT 0x02）；
   - 高速枚举报 bulk MPS=512，全速时动态返回 MPS=64 的配置描述符；设备/配置/字符串/qualifier/other-speed 描述符均支持；
-  - 字符串：`xv6-zig`、`xv6-zig RNDIS`、`0001`。
+  - 字符串：`xv6-zig`、`xv6-zig RNDIS`（NCM 模式为 `xv6-zig NCM`）、`0001`。
 - EP0 控制状态机（FIFO 模式）：
   - SETUP 以 RXFIFO 的 `SETUPRX` 状态事件到达，读 8 字节后解析标准/类请求；
   - 控制读：按 64 字节分包写入 EP0 IN FIFO（`DIEPTSIZ0` PKTCNT=1 + XFERSIZE），完成中断后继续下一包，最后以 `DOEPTSIZ0` 零长 OUT 接收状态阶段；
@@ -147,7 +160,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - 控制写（`SEND_ENCAPSULATED_COMMAND`）：预先编程 `DOEPTSIZ0`，从 RXFIFO `OUTRX` 累积数据，`OUTDONE` 后处理并发送零长 IN 状态；
   - `GET_ENCAPSULATED_RESPONSE` 从排队响应缓冲区返回数据；不支持的请求 STALL EP0；
   - SET_ADDRESS 直接写 DCFG.DEVADDR（与 Linux DWC2 gadget 一致，由核心在状态阶段处理地址切换）。
-- 数据端点：EP2 OUT 持续挂 4096 字节接收（包数按 MPS 计算），`OUTRX` 写入缓冲，`OUTDONE` 解 RNDIS 数据包（支持一次传输多个包，最多 4 个）并回调网络栈；EP2 IN 使用 4 个发送槽，`tx()` 把 Ethernet 帧封装为 44 字节 RNDIS 数据头入队，`poll()` 按 `DTXFSTS2` 可用空间写入 FIFO（1 KiB FIFO 循环填充），`DIEPINT2.XFERCOMPL` 完成当前传输。
+- 数据端点（两种模式共用）：EP2 OUT 持续挂 4096 字节接收（包数按 MPS 计算），`OUTRX` 写入缓冲，`OUTDONE` 后 NCM 解 NTB16 / RNDIS 解 44 字节 RNDIS 数据头并回调网络栈；EP2 IN 使用 4 个发送槽（每槽 1562 字节，NCM 28 字节 NTB 头 / RNDIS 44 字节头均放得下），`tx()` 封装入队，`poll()` 按 `DTXFSTS2` 可用空间写入 FIFO（1 KiB FIFO 循环填充），`DIEPINT2.XFERCOMPL` 完成当前传输。
 - 总线事件：轮询 `GINTSTS` 的 `USBRST`（清地址、停用端点、复位 RNDIS/发送/接收状态、冲洗 FIFO、重新武装 EP0 SETUP）与 `ENUMDONE`（读 DSTS.ENUMSPD 决定 HS/FS 与 bulk MPS）。
 - RNDIS 控制协议（`rndis.zig`，纯逻辑，有主机单元测试）：处理 INITIALIZE(2)→INITIALIZE_CMPLT(52 字节，max transfer 4096、1 packet/transfer)、QUERY(4)→QUERY_CMPLT（支持 OID_GEN_SUPPORTED_LIST/HARDWARE_STATUS/MEDIA_*/MAXIMUM_FRAME_SIZE/LINK_SPEED/BLOCK_SIZE/VENDOR_ID/VENDOR_DESCRIPTION/CURRENT_PACKET_FILTER/MAXIMUM_TOTAL_SIZE/PHYSICAL_MEDIUM 与 OID_802_3_*；未知 OID 返回 NOT_SUPPORTED）、SET(5)→SET_CMPLT（记录 packet filter，接受多播列表）、RESET(6)→RESET_CMPLT、KEEPALIVE(8)→KEEPALIVE_CMPLT、HALT(3) 复位状态；缓冲区偏移按 RNDIS 规范相对 RequestId（消息偏移 8），QUERY_CMPLT 的 offset 固定为 16（数据从偏移 24 开始）。
 - 数据包头：`msg_type=1`、`msg_len=44+frame_len`、`data_offset=36`（从消息起点算，Linux 解析为 `8+offset=44`）、`data_len=frame_len`，与 Linux `rndis_host.c` 的 `rndis_tx_fixup/rx_fixup` 一致。
@@ -164,7 +177,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
   - 交换哈希 `H = SHA256(string(V_C)||string(V_S)||string(I_C)||string(I_S)||string(K_S)||string(Q_C)||string(Q_S)||mpint(K))`，其中 X25519 共享密钥按大端无符号整数编码为 SSH mpint（必要时前导 0）；
   - 密钥派生 `KDF(letter) = SHA256(mpint(K)||H||letter||session_id)`，A/B 为方向 IV，C/D 为 AES-128 密钥，E/F 为 HMAC-SHA-256 密钥；
   - 记录层：`packet_length(4)||padding_len(1)||payload||padding`，padding 至少 4 字节并补齐到 8（未加密）/16（AES-CTR）字节；加密阶段 MAC = HMAC-SHA256(mac_key, seq_be32 || 明文包)，先加密明文包再附 MAC；序列号在 NEWKEYS 后继续递增（不实现 strict-kex/rekey）；
-  - 认证：仅 `root` + `password`（`xv6`），`none`/`publickey` 等返回失败并列出 `password`；
+  - 认证：仅 `root` + `password`（默认 `milkv`，与官方 Milk-V 镜像一致），`none`/`publickey` 等返回失败并列出 `password`；
   - 会话：`pty-req`（记录 pty 标志并回成功）、`env`、`shell`、`exec`、`window-change`；`CHANNEL_OPEN session` 确认窗口 256 KiB、最大包 16384；客户端数据通过 `ptyInput` 行规程（可打印 ASCII 回显、回车/换行发送整行、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin）或直接写入 shell stdin 管道；shell stdout 读取后按对端窗口/最大包切分为 `CHANNEL_DATA`；shell 退出（管道 EOF）后依次发送 `CHANNEL_EOF`、`exit-status` 请求（状态 0）和 `CHANNEL_CLOSE`。
 - xv6 侧进程模型：`init` 派生 `sshd` 和 `sh`；`sshd` 主循环 `accept` 后**单进程顺序**运行 `server.run`，返回后 `close(conn)` 并 `wait(0)` 回收 shell 子进程，再回到 `accept`；每次 `run` 开头调用 `reset()` 清除所有连接级状态，支持连续多次连接。`sshd` 二进制约 87 KB，复用同一 `server` BSS 对象（约 60 KB），栈需求约 4–8 KB（2 页用户栈）。
 - 安全边界：固定演示主机密钥、固定密码、无熵源、无速率限制；见 README。
@@ -176,13 +189,13 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
 - 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSmall` 编译 Zig 模块并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
 - 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像。
-- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像，另生成 `boot.scr`，安装到 `zig-out/duo/`。
+- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`... fit Image tools/duo256m.dtb boot.sd` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`）；`... bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本；全部安装到 `zig-out/duo/`。
 - `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块。
 
 ## 9. 测试策略
 
-1. `zig test kernel/net/rndis.zig`：RNDIS 控制消息、OID 查询/设置、帧封装/解封装。
+1. `zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig`：RNDIS 控制消息、OID 查询/设置、帧封装/解封装；NCM NTB16 封装/解析（含 Linux 主机风格的 NDP 后置/多 datagram 布局）；DHCP DISCOVER→OFFER→REQUEST→ACK。
 2. `zig build ssh-host-test` + 系统 `ssh`：在主机上验证 KEX、签名、加密、认证、exec/pty/窗口/关闭逻辑。
-3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe）。
+3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe），覆盖 exec、pty、连续连接、`ps/free/df/uname/uptime/top`、shell 内建与 cwd 提示符。
 4. xv6 `usertests`：回归进程/内存/文件系统/管道语义；注意 `USERSTACK=2` 是为同时满足 `bigargtest` 与 `sshd`。
 5. Duo 硬件：按 `docs/DUO256.md` 的清单验证。
