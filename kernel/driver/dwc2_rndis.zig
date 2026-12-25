@@ -1,7 +1,8 @@
-//! SG2002 / Milk-V Duo 256M USB device controller (Synopsys DWC2) running a
-//! CDC-NCM (default, matching official Milk-V images since V1.1.2) or
-//! CDC-ACM + RNDIS (`-Dduo-usb-net=rndis`) Ethernet gadget in FIFO (slave)
-//! mode.
+//! Milk-V Duo (CV1800B) and Duo 256M (SG2002) USB device controller
+//! (Synopsys DWC2) running a CDC-NCM (default, matching official Milk-V
+//! images since V1.1.2) or CDC-ACM + RNDIS (`-Dduo-usb-net=rndis`) Ethernet
+//! gadget in FIFO (slave) mode.  The register/PHY/clock/reset layout is the
+//! same on CV1800B and SG2002 (Linux `cv180x.dtsi` + `phy-cv1800-usb2.c`).
 //!
 //! The driver is polled from the 10 ms timer tick: no USB interrupts or DMA
 //! are used.  It exposes the same tiny interface as virtio-net:
@@ -10,7 +11,8 @@
 //! Status: implemented against the DWC2 4.20a register model, the Linux
 //! f_ncm/cdc_ncm and g_ether/f_rndis descriptors and protocol helpers.  The
 //! NCM/RNDIS helpers are host unit-tested; the DWC2 register path has not
-//! been exercised on physical Duo 256M hardware; see docs/DUO256.md.
+//! been exercised on physical Duo or Duo 256M hardware; see docs/DUO64.md
+//! and docs/DUO256.md.
 
 const std = @import("std");
 
@@ -1243,7 +1245,7 @@ fn coreInit() void {
 pub fn init() void {
     rndis.init(platform.net_mac);
 
-    // Do not touch the controller unless the SG2002 clock/PHY setup is in use.
+    // Do not touch the controller unless the CV1800B/SG2002 clock/PHY setup is in use.
     if (!platform.use_dwc2_rndis) return;
 
     phyClockResetInit();

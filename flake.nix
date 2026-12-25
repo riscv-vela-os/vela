@@ -1,5 +1,5 @@
 {
-  description = "Vela: RISC-V operating system for Milk-V Duo 256M and QEMU";
+  description = "Vela: RISC-V operating system for Milk-V Duo 64M/256M and QEMU";
   inputs.nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
   outputs =
     {

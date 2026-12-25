@@ -22,8 +22,8 @@ QEMU="${QEMU:-qemu-system-riscv64}"
 OPENSBI="${OPENSBI:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin}"
 SSH_PORT="${SSH_PORT:-2222}"
 
-if [[ "$PLATFORM" == "duo256" ]]; then
-  echo "duo256 boots on real hardware; use PLATFORM=qemu-ramdisk for the closest QEMU test" >&2
+if [[ "$PLATFORM" == duo* ]]; then
+  echo "$PLATFORM boots on real hardware; use PLATFORM=qemu-ramdisk for the closest QEMU test" >&2
   exit 2
 fi
 

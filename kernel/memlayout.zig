@@ -12,14 +12,18 @@
 //!   10002000 -- virtio-mmio slot 1 (net)
 //!   80000000 -- RAM (kernel loaded here in M-mode, or 0x80200000 after OpenSBI)
 //!
-//! Milk-V Duo 256M (SG2002) layout:
-//!   03000000 -- syscon / USB PHY
+//! Milk-V Duo (CV1800B, 64 MiB) and Duo 256M (SG2002, 256 MiB) layout:
+//!   03000000 -- syscon / USB PHY (PHY control at +0x48)
+//!   03002000 -- clock gates / bypass
+//!   03003000 -- reset controller
 //!   04140000 -- UART0 (DesignWare APB UART, 32-bit regs, stride 4)
 //!   04310000 -- SDHCI0
 //!   04340000 -- DWC2 USB OTG controller
 //!   70000000 -- PLIC (T-Head variant)
 //!   74000000 -- CLINT (timebase 25 MHz)
 //!   80000000 -- DRAM (OpenSBI at 0x80000000, kernel linked at 0x80200000)
+//!               Duo 64M: usable memory ends at 0x83f40000 (top 0xc0000 is
+//!               C906L FreeRTOS); Duo 256M: we manage the lower 128 MiB.
 
 const riscv = @import("riscv.zig");
 const platform = @import("platform.zig");
@@ -63,7 +67,7 @@ pub inline fn plicSClaim(hart: u64) u64 {
     return plic +% 0x201004 +% (hart *% 0x2000);
 }
 
-// SG2002 USB OTG (DWC2) and USB PHY syscon.
+// CV1800B/SG2002 USB OTG (DWC2) and USB PHY syscon.
 pub const dwc2 = platform.dwc2_base;
 pub const usbphy_syscon = platform.usbphy_syscon;
 pub const usbphy_offset = platform.usbphy_offset;

@@ -1,6 +1,6 @@
 # 安全说明（Security Policy）
 
-Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk-V Duo 256M / QEMU）。
+Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk-V Duo 64M / Duo 256M / QEMU）。
 **它不是生产级安全系统，不应暴露在不可信网络或用于承载敏感数据。**
 
 ## 支持的版本
@@ -32,8 +32,13 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
   （freestanding xv6 用户程序无 libc stack canary）或 W^X 强化。
 - **USB/DHCP**：板端在 `192.168.42.1/24` 上运行 DHCP 服务器且不提供路由/DNS；同一 USB 链路上的
   主机都在同一二层广播域内，请仅连接可信主机。
-- **硬件验证**：DWC2 USB、CDC-NCM/RNDIS、SG2002 UART 与官方 U-Boot `boot.sd` 加载流程尚未在真实
-  Duo 256M 硬件上验证，可能包含未发现的缺陷。
+- **硬件验证**：DWC2 USB、CDC-NCM/RNDIS、CV1800B/SG2002 UART、官方 U-Boot `boot.sd` 加载流程
+  （含 Duo 64M 的 V1/V2 双配置 FIT 与 64 MiB 内存布局）尚未在真实 Milk-V Duo 或 Duo 256M 硬件上验证，
+  可能包含未发现的缺陷。
+- **Duo 64M 内存边界**：CV1800B 顶部 `0x83f40000..0x84000000` 是 C906L FreeRTOS 保留区；内核
+  `phy_stop=0x83f40000` 刻意不管理该区。若自行修改内存边界常量，可能破坏协处理器系统。
+- **USB 网卡同网段**：Duo 64M / Duo 256M 默认均为 `192.168.42.1/24` 且运行 DHCP；不要把 USB 网卡
+  桥接到不可信网络，也不要在同一主机上同时无隔离地连接两块板卡。
 
 ## 已实现的加固措施
 

@@ -1,12 +1,14 @@
 //! Compile-time platform description.
 //!
-//! Three boards are supported:
+//! Five targets are supported:
 //!   * `qemu`       - QEMU `virt` machine, kernel entered in M-mode at 0x80000000
 //!                    (used for fast regression tests).
 //!   * `qemu-sbi`   - QEMU `virt` + OpenSBI, kernel entered in S-mode at
 //!                    0x80200000.  Exercises the exact same boot path / timer
-//!                    model as the Duo 256 without needing the real board.
-//!   * `duo256`     - Milk-V Duo 256M (Sophgo SG2002, T-Head C906).
+//!                    model as the Duo boards without needing real hardware.
+//!   * `qemu-ramdisk` - QEMU `virt` + OpenSBI with the embedded root filesystem.
+//!   * `duo64`      - Milk-V Duo (Sophgo CV1800B, 64 MiB DRAM, T-Head C906).
+//!   * `duo256`     - Milk-V Duo 256M (Sophgo SG2002, 256 MiB DRAM, T-Head C906).
 //!
 //! Everything board specific that is needed at compile time lives here so the
 //! rest of the kernel stays platform independent.
@@ -18,16 +20,21 @@ pub const Platform = enum {
     qemu,
     @"qemu-sbi",
     /// QEMU + OpenSBI with the root filesystem embedded in the kernel, like
-    /// the Duo build.  Used to test the ramdisk boot path without hardware.
+    /// the Duo builds.  Used to test the ramdisk boot path without hardware.
     @"qemu-ramdisk",
+    /// Milk-V Duo (CV1800B, 64 MiB DRAM).
+    duo64,
+    /// Milk-V Duo 256M (SG2002, 256 MiB DRAM).
     duo256,
 };
 
 pub const platform: Platform = std.meta.stringToEnum(Platform, build_options.platform) orelse
     @compileError("unknown platform '" ++ build_options.platform ++ "'");
 
-pub const is_qemu = platform != .duo256;
-pub const is_duo = platform == .duo256;
+pub const is_duo64 = platform == .duo64;
+pub const is_duo256 = platform == .duo256;
+pub const is_duo = is_duo64 or is_duo256;
+pub const is_qemu = !is_duo;
 pub const is_qemu_ramdisk = platform == .@"qemu-ramdisk";
 
 /// On the Duo the vendor FSBL loads OpenSBI + U-Boot, and U-Boot starts the
@@ -37,13 +44,14 @@ pub const boot_s_mode = platform != .qemu;
 /// Use the SBI TIME extension instead of the Sstc `stimecmp` CSR.
 pub const use_sbi_timer = boot_s_mode;
 
-/// Use the PLIC for UART/virtio interrupts.  The SG2002 PLIC uses a T-Head
-/// specific context layout and we do not need it: the periodic timer poller
-/// services UART and USB instead (see trap.clockIntr).
+/// Use the PLIC for UART/virtio interrupts.  The CV1800B/SG2002 PLIC uses a
+/// T-Head specific context layout and we do not need it: the periodic timer
+/// poller services UART and USB instead (see trap.clockIntr).
 pub const use_plic = platform == .qemu;
 
-/// Build the root file system image into the kernel (Duo has no virtio).
-pub const use_ramdisk = platform == .duo256 or platform == .@"qemu-ramdisk";
+/// Build the root file system image into the kernel (the Duo boards have no
+/// virtio block device and xv6 has no SDHCI driver).
+pub const use_ramdisk = is_duo or platform == .@"qemu-ramdisk";
 
 /// Load the root file system from a virtio-mmio block device (QEMU only).
 pub const use_virtio_disk = !use_ramdisk;
@@ -58,7 +66,7 @@ pub const use_virtio_net = !is_duo;
 pub const DuoUsbNet = enum { ncm, rndis };
 pub const duo_usb_net: DuoUsbNet = std.meta.stringToEnum(DuoUsbNet, build_options.duo_usb_net) orelse .ncm;
 
-/// DWC2 USB device controller + CDC-NCM/RNDIS gadget on the SG2002.
+/// DWC2 USB device controller + CDC-NCM/RNDIS gadget on CV1800B/SG2002.
 pub const use_dwc2_rndis = is_duo;
 
 /// Kernel link / load address.  On S-mode builds the kernel starts at
@@ -71,30 +79,41 @@ pub const kernel_base: u64 = if (boot_s_mode) 0x80200000 else 0x80000000;
 /// Entry offset of the kernel payload after the 64-byte Image header.
 pub const image_header_size: u64 = 0x40;
 
-/// Top of physical memory managed by the page allocator.  QEMU is started with
-/// 128 MiB; the Duo has 256 MiB, but we leave the upper half alone so the FDT,
-/// U-Boot and OpenSBI reserved regions can never be overwritten.
-pub const phy_stop: u64 = 0x88000000;
+/// Top of physical memory managed by the page allocator.
+///
+/// * QEMU is started with 128 MiB (0x80000000..0x88000000).
+/// * Duo 256M: we only manage the lower 128 MiB of its 256 MiB, leaving the
+///   upper half alone so U-Boot/FDT/OpenSBI/RTOS reserved regions cannot be
+///   overwritten.
+/// * Duo 64M (CV1800B): the official device tree exposes `0x80000000` with
+///   size `0x3f40000` (63.25 MiB); the top `0xc0000` at `0x83f40000` is the
+///   C906L FreeRTOS `fast_image` region and MUST NOT be touched.  OpenSBI
+///   owns the low 512 KiB below our `0x80200000` link address.
+pub const phy_stop: u64 = switch (platform) {
+    .duo64 => 0x83f40000,
+    .duo256 => 0x88000000,
+    else => 0x88000000,
+};
 
-/// First hart id / smp layout.  The Duo kernel runs on the single Linux-capable
-/// C906 hart.
+/// First hart id / smp layout.  Both Duo boards expose a single Linux-capable
+/// C906 hart (the CV1800B's second C906L runs the vendor RTOS separately).
 pub const max_cpus: usize = if (is_duo) 1 else 8;
 
 // ---------------------------------------------------------------------------
 // UART
 // ---------------------------------------------------------------------------
 
-/// SG2002 UART0 is a Synopsys DesignWare APB UART (16550 compatible register
-/// set, but 32-bit registers with a stride of 4 bytes).  QEMU's virt machine
-/// has a plain byte-wide 16550A.
+/// CV1800B/SG2002 UART0 is a Synopsys DesignWare APB UART (16550 compatible
+/// register set, but 32-bit registers with a stride of 4 bytes).  QEMU's virt
+/// machine has a plain byte-wide 16550A.
 pub const uart_base: u64 = if (is_duo) 0x04140000 else 0x10000000;
 pub const uart_irq: u32 = if (is_duo) 44 else 10;
 pub const uart_reg_shift: u5 = if (is_duo) 2 else 0;
 pub const uart_reg_width: u8 = if (is_duo) 4 else 1;
 
-/// The SG2002 UART clock is configured by FSBL/U-Boot for 115200 8N1.
+/// The CV1800B/SG2002 UART clock is configured by FSBL/U-Boot for 115200 8N1.
 /// Reprogramming the divisor with the wrong input clock is a classic way to
-/// brick the console, so on the Duo we leave it alone.
+/// brick the console, so on the Duo boards we leave it alone.
 pub const uart_needs_init = !is_duo;
 
 /// Console input/output is interrupt driven on QEMU and polled from the timer
@@ -110,9 +129,9 @@ pub const clint_base: u64 = if (is_duo) 0x74000000 else 0x02000000;
 pub const plic_base: u64 = if (is_duo) 0x70000000 else 0x0c000000;
 pub const plic_size: u64 = if (is_duo) 0x04000000 else 0x04000000;
 
-/// QEMU virt timebase is 10 MHz, SG2002 is 25 MHz.  A 10 ms tick gives
-/// responsive networking/console polling without making timer interrupts
-/// dominant.
+/// QEMU virt timebase is 10 MHz; CV1800B and SG2002 are both 25 MHz.  A 10 ms
+/// tick gives responsive networking/console polling without making timer
+/// interrupts dominant.
 pub const tick_cycles: u64 = if (is_duo) 250_000 else 100_000;
 
 // ---------------------------------------------------------------------------
@@ -125,7 +144,7 @@ pub const virtio_net_base: u64 = 0x10002000;
 pub const virtio_net_irq: u32 = 2;
 
 // ---------------------------------------------------------------------------
-// SG2002 USB gadget (DWC2)
+// CV1800B / SG2002 USB gadget (DWC2)
 // ---------------------------------------------------------------------------
 
 pub const dwc2_base: u64 = 0x04340000;

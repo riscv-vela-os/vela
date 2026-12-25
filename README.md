@@ -1,21 +1,21 @@
-# Vela：面向 Milk-V Duo 256M 的 RISC-V 操作系统
+# Vela：面向 Milk-V Duo / Duo 256M 的 RISC-V 操作系统
 
 > 代码仓库：<https://github.com/riscv-vela-os/vela> · 安全说明：[SECURITY.md](SECURITY.md)
 
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
-- **目标平台**：Milk-V Duo 256M（Sophgo SG2002，T-Head C906 RV64GC，256 MiB DRAM）+ QEMU `virt`（自动化测试与开发）
+- **目标平台**：Milk-V Duo（Sophgo CV1800B，T-Head C906 RV64GC，64 MiB DRAM）、Milk-V Duo 256M（SG2002，C906 RV64GC，256 MiB DRAM）+ QEMU `virt`（自动化测试与开发）
 - **内核**：Zig 编写（S-mode 启动 / M-mode 测试启动、Sv39 虚拟内存、进程调度、陷阱、PLIC/SBI 定时器、日志文件系统、字符/管道/套接字文件、系统信息统计）
 - **网络**：内核内置精简 TCP/IP（Ethernet/ARP/IPv4/ICMP/UDP/TCP 服务端 + DHCP 服务端）+ socket 系统调用
 - **SSH**：用户态 `sshd`，支持 OpenSSH 客户端密码登录、`exec` 与交互式 `pty`（`shell`）会话
-- **USB 网络（Duo 256M）**：默认 **CDC-NCM + DHCP**（与官方 V1.1.2+ 镜像一致），可选 `-Dduo-usb-net=rndis` 构建 RNDIS；板端 IP `192.168.42.1`，主机自动获取 `192.168.42.x`
+- **USB 网络（Duo 64M / Duo 256M）**：默认 **CDC-NCM + DHCP**（与官方 V1.1.2+ 镜像一致），可选 `-Dduo-usb-net=rndis` 构建 RNDIS；板端 IP 均为 `192.168.42.1`，主机自动获取 `192.168.42.x`
 - **常用命令与 Shell**：`top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`whoami`、`hostname` 等；交互式 shell 带路径提示符、历史、内建命令、跨目录命令查找
 - **默认凭据**：用户名 `root`，密码 `milkv`（与官方 Milk-V 镜像默认密码一致；在 `user/sshd.zig` 中修改）
 - **项目名称**：**Vela**（代码/主机名/命令标识统一使用小写 `vela`）
 
 > ⚠️ **安全提示**：这是教学/实验性质的操作系统。主机密钥是编译进内核的固定演示密钥，默认密码 `milkv` 公开且静态写入镜像；没有 rekey、端口转发、SCP/SFTP。`sshd` 启用了 Zig `ReleaseSafe` 运行时边界检查、常量时间密码/MAC 比较，并在单连接认证失败 6 次后断开，但仍**请勿暴露到不可信网络**。详见 [SECURITY.md](SECURITY.md) 与 [限制与安全](#限制与安全)。
 >
-> Vela 是一个独立实现、基于 xv6 架构与接口的操作系统；对照官方 Milk-V Duo 256M 文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
+> Vela 是一个独立实现、基于 xv6 架构与接口的操作系统；硬件细节与验证清单见 [docs/DUO64.md](docs/DUO64.md)、[docs/DUO256.md](docs/DUO256.md)，对照官方文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 
 ---
 
@@ -87,34 +87,49 @@ zig build ssh-host-test              # 原生主机 SSH 协议测试服务，监
 
 ---
 
-## 2. Milk-V Duo 256M 构建与烧录（对照官方文档）
+## 2. Milk-V Duo 系列构建与烧录（对照官方文档）
 
-### 2.1 官方启动链与我们的产物
+### 2.1 两款硬件差异与官方启动链
 
-官方 Duo 256M SD 卡镜像（SDK v2，`milkv-duo256m-musl-riscv64-sd`）的分区布局：
+| 项目 | Milk-V Duo（64M） | Milk-V Duo 256M |
+|---|---|---|
+| SoC | CVITEK CV1800B | Sophgo SG2002 |
+| RISC-V 核（本系统使用） | 1× C906 @1GHz（RV64IMAFDC，Sv39）；另一颗 C906L 运行 vendor RTOS，本系统不接管 | 1× C906 @1GHz（RV64IMAFDC，Sv39）；另有 Cortex-A53，本系统不使用 |
+| DRAM | 64 MiB SIP；官方 DTB `memory@80000000` 为 `0x80000000..0x83f40000`（63.25 MiB）；顶部 `0x83f40000..0x84000000`（`0xc0000`）保留给 C906L FreeRTOS `fast_image` | 256 MiB SIP；本系统只管理低 128 MiB（`0x80000000..0x88000000`） |
+| 平台名 | `duo64` | `duo256` |
+| 推荐官方镜像 | **V1 SDK**（如 `milkv-duo-sd-v1.1.4.img`；官方建议 64M 使用 V1）；V2 的 `milkv-duo-musl-riscv64-sd_v2.0.x.img` 也可启动 | **V2 SDK**（如 `milkv-duo256m-musl-riscv64-sd_v2.0.1.img`） |
+| stock U-Boot 查找的 FIT 配置名 | V1：`config-cv1800b_milkv_duo_sd`；V2：`config-cv1800b_milkv_duo_musl_riscv64_sd`（我们的 `boot.sd` 同时包含两个配置与各自 DTB，默认 V1） | `config-sg2002_milkv_duo256m_musl_riscv64_sd` |
+| 串口 | UART0 `0x04140000`；pin16 TX / pin17 RX / pin18 GND，3.3V TTL，115200 8N1 | 同左；另有 pin35 Boot-Switch 短接 GND 会切到 ARM |
+| USB 网卡 | DWC2 `0x04340000` + CV1800B USB2 PHY（`syscon+0x48`、时钟门控/复位与 SG2002 相同布局）；默认 CDC-NCM + DHCP | 同左（SG2002 DWC2/PHY） |
+| 时间基准 | 25 MHz（CLINT `0x74000000`） | 25 MHz |
+| 内核加载/入口 | FIT kernel load/entry `0x80200000`；`Image` 64 字节头位于 `0x80200000`，跳到 `_entry=0x80200040` | 同左 |
 
-| 分区 | 内容 |
-|---|---|
-| p1，FAT32，128 MiB，bootable | `fip.bin`（FSBL + OpenSBI + U-Boot）、`boot.sd`（FIT 镜像，包含 Linux 内核与 DTB） |
-| p2，ext4，768 MiB（官方可扩展） | 官方 Linux rootfs（本系统不使用） |
+共同点：microSD 卡 > 1 GB；官方镜像分区为 p1 FAT32 128 MiB（bootable，含 `fip.bin` + `boot.sd`）和 p2 ext4 768 MiB（官方 Linux rootfs，本系统不挂载）。启动链为 BootROM → `fip.bin` 中的 FSBL → OpenSBI → U-Boot；stock U-Boot 启动时会从 p1 FAT 加载 `boot.sd` 并以 `bootm` 启动 FIT 里的内核（Duo 256M 的 SDK v2 U-Boot 默认 `bootcmd=run sdboot`；Duo 64M V1/V2 的具体命令名以固件环境为准）。我们的内核忽略 U-Boot 传入的 FDT（仅用于满足 `bootm` 流程），`sshd`/shell 的根文件系统是内嵌在 `Image` 里的 4 MiB RAM 文件系统（重启丢失）。
 
-官方 U-Boot 默认 `bootcmd=run sdboot`：从 p1 FAT 加载 `boot.sd`，执行 `bootm`，查找 FIT 配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`。
+### 2.2 构建产物（Duo 256M 与 Duo 64M）
 
-我们的构建产物（`zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`）：
+```bash
+# Milk-V Duo 256M（SG2002）
+zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe
 
-| 文件（`zig-out/duo/`） | 说明 |
-|---|---|
-| `boot.sd` | **官方启动流程使用**：FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，gzip 压缩内核，`load/entry=0x80200000`，CRC32/SHA-256 校验，内嵌官方 DTB；约 223 KiB |
-| `boot-ncm.sd` / `boot-rndis.sd` | 按 `-Dduo-usb-net` 命名的同一 FIT 副本，便于同时保存两种 USB 网络模式 |
-| `Image` | RISC-V Linux 风格平铺镜像（0x80200000 处 64 字节头 + 内核 + 内嵌 4 MiB 根文件系统 + 补零 BSS，约 8.9 MB），供手动 `booti` |
-| `boot.scr` | U-Boot 脚本（`load Image; booti 0x80200000 ${fdtcontroladdr}`），供旧版 U-Boot 或手动启动 |
-| `kernel.elf` | 同一内核 ELF（入口 `0x80200040`），可 `bootelf` 或 GDB 调试 |
+# Milk-V Duo 64M（CV1800B）；默认 CDC-NCM，可选 -Dduo-usb-net=rndis
+zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe
+```
 
-### 2.2 烧录 / 启动步骤（官方推荐）
+| 产物目录 | `boot.sd`（官方启动流程使用） | 其他文件 |
+|---|---|---|
+| `zig-out/duo256/` | FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`；gzip 内核（`load/entry=0x80200000`、CRC32）内嵌官方 `tools/duo256m.dtb`（SHA-256）；约 223 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 8.9 MB）、`boot.scr`（手动 `booti`）、`kernel.elf` |
+| `zig-out/duo64/` | FIT 镜像，同时含 **V1** 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1`）与 **V2** 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2`），共用 `kernel-1`；内嵌官方 V1.1.4/V2.0.1 DTB；约 243 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 8.9 MB）、`boot.scr`、`kernel.elf` |
+
+- 两个平台的 `Image` 都是 RISC-V Linux 风格平铺镜像：`0x80200000` 处 64 字节头（`code0 = jal x0,+64`、`RISCV\0\0\0` magic），入口 `0x80200040`，并含补零 BSS 与内嵌 4 MiB 根文件系统；`kernel.elf` 是同一内核 ELF，可 GDB 调试或 `bootelf`。
+- Duo 64M 的内核只管理到 `0x83f40000`（`kernel/platform.zig` 中 `phy_stop`），不触碰顶部 `0xc0000` 的 C906L FreeRTOS 区，也不触碰低区 `0x80000000` 起的 OpenSBI/FSBL 保留区（SDK memmap 512 KiB；DTB memreserve V1 512 KiB / V2 256 KiB）；内核自身约到 `0x80a89000`，页分配器初始可管理 13,495 页（约 52.7 MiB）。
+- Duo 64M 的 USB PHY/时钟/复位寄存器布局与 SG2002 相同（依据主线 Linux `cv180x.dtsi` / `phy-cv1800-usb2.c`：`syscon+0x48`、`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18、`RST_USB=11`、`RST_COMBO_PHY0=58`）；DWC2 FIFO/端点驱动与 NCM/RNDIS、DHCP、SSH 全部复用同一实现。
+
+### 2.3 Duo 256M 烧录 / 启动步骤（官方推荐）
 
 1. 准备 microSD 卡（> 1 GB），烧录官方 Duo 256M **RISC-V** 镜像（`milkv-duo256m-musl-riscv64-sd_v2.0.1.img` 或更新版本；不要短接 pin 35 Boot-Switch，保持 RISC-V 核启动，串口首行日志以 `C.` 开头）。
 2. 在电脑上挂载 SD 卡第一个 FAT 分区，**备份**原有 `boot.sd` 和 `fip.bin`。
-3. 用 `zig-out/duo/boot.sd` 覆盖 FAT 分区中的 `boot.sd`（保留 `fip.bin` 不变）。
+3. 用 `zig-out/duo256/boot.sd` 覆盖 FAT 分区中的 `boot.sd`（保留 `fip.bin` 不变）。
 4. 插入 SD 卡、连接 USB-C（供电/数据）与可选串口，上电。U-Boot 的 `sdboot` 会自动加载我们的 `boot.sd`，串口应出现内核日志、`sshd: listening on port 22 (user root, password auth)` 和 `init: starting sh`。
 5. USB 网络：官方 V1.1.2+ 使用 CDC-NCM + DHCP，本系统默认相同。Linux/macOS/Windows 10+ 免驱；主机应自动获得 `192.168.42.x` 地址，然后：
 
@@ -134,9 +149,7 @@ ssh root@192.168.42.1
 
 > **DHCP 说明**：内核在 UDP 67 端口实现精简 DHCP 服务器：OFFER/ACK 地址池 `192.168.42.2–192.168.42.242`（按客户端 MAC 确定性分配），租期 1 小时，广播地址 192.168.42.255；与官方 dnsmasq 配置一致，不下发路由器/DNS 选项。
 
-### 2.3 备用启动方式（旧 U-Boot / 手动调试）
-
-如果 SD 卡使用旧版 V1 U-Boot，或自动启动失败，可在 U-Boot 串口命令行手动执行：
+若自动启动失败，可在 U-Boot 串口命令行手动执行（分区号可用 `mmc list` / `part list mmc 0` 确认）：
 
 ```text
 mmc dev 0
@@ -144,32 +157,51 @@ load mmc 0:1 0x80200000 Image
 booti 0x80200000 ${fdtcontroladdr}
 ```
 
-也可以把 `Image` 和 `boot.scr` 放入 FAT 分区，由支持 `boot.scr` 的 U-Boot 执行（`boot.cmd` 见 `tools/boot.cmd`）。不同批次 U-Boot 分区号可能不同，用 `mmc list` / `part list mmc 0` 确认。
+也可以把 `Image` 和 `boot.scr` 放入 FAT 分区，由支持 `boot.scr` 的 U-Boot 执行（`tools/boot.cmd`）。更详细的 Duo 256M 硬件与排查见 [docs/DUO256.md](docs/DUO256.md)。
 
-### 2.4 USB 网络模式：NCM（默认）与 RNDIS（可选）
+### 2.4 Duo 64M 烧录 / 启动步骤（CV1800B）
+
+1. 准备 microSD 卡（> 1 GB），烧录官方 **Duo 64M RISC-V** 镜像。官方文档建议 64M 使用 **V1 SDK** 镜像（如 `milkv-duo-sd-v1.1.4.img`）；也可使用 V2 SDK 的 `milkv-duo-musl-riscv64-sd_v2.0.x.img`。Duo 64M（CV1800B）没有 Cortex-A53，也不涉及 pin 35 的 RISC-V/ARM 切换。
+2. 挂载 SD 卡 p1 FAT 分区，**备份**原有 `boot.sd` 与 `fip.bin`。
+3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 的 `boot.sd`（保留 `fip.bin` 与 p2 rootfs 不变）。这个 FIT 同时包含 V1 与 V2 两个配置名及对应官方 DTB；stock U-Boot 无论按默认配置还是按 `config-cv1800b_milkv_duo_sd` / `config-cv1800b_milkv_duo_musl_riscv64_sd` 查找都能命中。
+4. 插卡上电（USB-C 供电/数据；可选串口：pin16 TX→白线、pin17 RX→绿线、pin18 GND→黑线，3.3V TTL，115200 8N1）。stock U-Boot 应自动加载我们的 FIT，串口出现内核日志、`DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)` 与 `init: starting sh`。
+5. USB 网络与 Duo 256M 相同：默认 CDC-NCM + DHCP，板端 `192.168.42.1/24`，主机自动获得 `192.168.42.2–242` 地址，然后：
+
+```bash
+ping 192.168.42.1
+ssh root@192.168.42.1        # 密码 milkv
+```
+
+若主机未自动获取地址，手动配置主机 USB 网卡为 `192.168.42.100/24`（无网关）后再 `ssh root@192.168.42.1`。也可用 `-Dduo-usb-net=rndis` 构建 RNDIS 版本（`zig-out/duo64/boot-rndis.sd`，重命名为 `boot.sd` 覆盖）。
+
+- **内存布局注意**：CV1800B 的 64 MiB DRAM 顶部 `0x83f40000..0x84000000`（`0xc0000`）是第二颗 C906L 的 FreeRTOS `fast_image` 保留区；`phy_stop=0x83f40000` 已将其排除。不要把 `phy_stop` 改到 `0x84000000`，否则页分配器可能覆盖 RTOS 区。
+- 若自动启动失败，可在 U-Boot 命令行执行与 Duo 256M 相同的备用 `load mmc 0:1 0x80200000 Image; booti ...` 步骤。详细硬件依据与验证清单见 [docs/DUO64.md](docs/DUO64.md)。
+
+### 2.5 USB 网络模式：NCM（默认）与 RNDIS（可选，两款 Duo 通用）
 
 ```bash
 # 默认：CDC-NCM（与官方 V1.1.2+ 镜像一致，主机免驱）
+zig build duo-image -Dplatform=duo64  -Doptimize=ReleaseSafe
 zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe
 
 # 可选：RNDIS（面向旧版固件习惯 / 特定主机驱动）
+zig build duo-image -Dplatform=duo64  -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
-# 生成 zig-out/duo/boot.sd 与 boot-rndis.sd，将 boot-rndis.sd 重命名为 boot.sd 使用
+# 生成 boot.sd 与 boot-rndis.sd；将 boot-rndis.sd 重命名为 boot.sd 覆盖使用
 ```
 
 - **NCM 模式**：描述符按 Linux `f_ncm`：IAD `02/0D/00`，控制接口 `02/0D/00` + Header/Union/Ethernet/NCM 功能描述符，数据接口 altsetting 0/1（Bulk IN 0x82 / Bulk OUT 0x02，高速 512 / 全速 64 字节），中断通知端点 0x81（16 字节）；数据路径为 NTB16、无 CRC、单帧/次；支持 `GET_NTB_PARAMETERS`、`GET/SET_NTB_FORMAT`、`GET/SET_NTB_INPUT_SIZE`、`GET_MAX_DATAGRAM_SIZE`、`SET_ETHERNET_PACKET_FILTER` 等控制请求。
-- **RNDIS 模式**：与之前相同的 CDC-ACM/RNDIS 描述符与 RNDIS 1.0 控制/数据协议（`0525:A4A2`），同样使用 `192.168.42.1` + DHCP 服务器。Windows 可能需要按官方文档安装 RNDIS 驱动；Linux 由 `rndis_host` 自动绑定。
-- 两种模式都使用板端固定 IP `192.168.42.1/24`（官方 `usb-ncm.sh`/`usb-rndis.sh` 的 `ifconfig usb0 192.168.42.1`），不再使用早期的 `.129` 地址。
+- **RNDIS 模式**：CDC-ACM/RNDIS 描述符与 RNDIS 1.0 控制/数据协议（`0525:A4A2`），同样使用 `192.168.42.1` + DHCP 服务器。Windows 可能需要按官方文档安装 RNDIS 驱动；Linux 由 `rndis_host` 自动绑定。
+- 两种模式都使用板端固定 IP `192.168.42.1/24`（官方 `usb-ncm.sh`/`usb-rndis.sh` 的 `ifconfig usb0 192.168.42.1`），不使用早期固件的 `.129` 静态地址；主机通过内核 DHCP 服务自动获取 `.2–.242`。
 
-### 2.5 硬件验证状态（重要）
+### 2.6 硬件验证状态（重要）
 
-> 开发环境**没有物理 Duo 256M 板卡**。以下部分已完成代码实现、编译、协议单元测试，但**尚未在真实硬件上验证**：
-> - DWC2 gadget 寄存器级驱动（时钟/PHY/复位初始化、EP0 枚举状态机、FIFO 传输）
-> - CDC-NCM / RNDIS 在真实 Linux/Windows/macOS 主机上的枚举与数据吞吐
-> - SG2002 32 位步长 4 的 DW-APB UART0 控制台
-> - 官方 U-Boot `sdboot` 加载我们的 `boot.sd` 的实际启动过程（FIT 结构已通过 U-Boot `dumpimage -l` 与解包内容比对验证）
+> 开发环境**没有物理 Milk-V Duo（64M / 256M）板卡**。以下部分已完成代码实现、编译、协议单元测试与 FIT 结构校验，但**尚未在真实硬件上验证**：
+> - **Duo 64M（CV1800B）**：64 MiB 内存布局（`phy_stop=0x83f40000`）、DWC2 USB PHY/时钟/复位与 CDC-NCM/RNDIS 枚举与数据吞吐、DW-APB UART0、stock U-Boot 加载双配置 `boot.sd` 的实际启动过程
+> - **Duo 256M（SG2002）**：DWC2 gadget 寄存器级驱动、CDC-NCM/RNDIS 真实主机枚举与吞吐、DW-APB UART0、stock U-Boot `sdboot` 实际启动
+> - 真实主机上的 DHCP 自动获取地址与 SSH 登录（QEMU slirp 只验证到收到 DISCOVER 并生成 OFFER，不回传广播回复）
 >
-> 已通过 QEMU 验证的是共享软件路径：`qemu-ramdisk`（OpenSBI S-mode + SBI 定时器 + 轮询控制台 + 内嵌 ramdisk + virtio-net + SSH + 新命令/Shell）、DHCP/NCM/RNDIS 单元测试、SSH 协议主机测试。首次硬件启动请按 [docs/DUO256.md](docs/DUO256.md) 与 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md) 的清单逐项排查。
+> 已通过 QEMU 验证的是共享软件路径：`qemu-ramdisk`（OpenSBI S-mode + SBI 定时器 + 轮询控制台 + 内嵌 ramdisk + virtio-net + SSH + 新命令/Shell）、DHCP/NCM/RNDIS 单元测试、SSH 协议主机测试；FIT 结构已用 U-Boot `dumpimage -l` 与解包内核/DTB 逐字节比对验证（Duo 64M 两个配置均可解析）。首次硬件启动请按 [docs/DUO64.md](docs/DUO64.md)、[docs/DUO256.md](docs/DUO256.md) 与 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md) 的清单逐项排查。
 
 ---
 
@@ -180,7 +212,8 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 | `qemu`（默认） | QEMU M-mode `-bios none` | PLIC + 16550 中断 | virtio-blk | virtio-net（MMIO v2） | 最快回归测试；已通过全部脚本测试 |
 | `qemu-sbi` | OpenSBI → S-mode 0x80200000 | 10 ms 轮询 16550 | virtio-blk（轮询） | virtio-net | 验证 S-mode / SBI 定时器 / 轮询路径；已测试 |
 | `qemu-ramdisk` | OpenSBI → S-mode 0x80200000 | 同 `qemu-sbi` | **内嵌 fs.img** | virtio-net | 与 Duo 最接近的软件路径；已测试 |
-| `duo256` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | 目标硬件；**仅编译 + 协议单测 + FIT 校验，需硬件验证** |
+| `duo64` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo（CV1800B，64 MiB）；**仅编译 + 协议单测 + FIT 校验，需硬件验证** |
+| `duo256` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo 256M（SG2002）；**仅编译 + 协议单测 + FIT 校验，需硬件验证** |
 
 常用构建选项：
 
@@ -189,7 +222,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 - `-Dssh-port=2222`（`zig build qemu` 的 hostfwd 端口）
 - `-Dopensbi=/path/to/fw_dynamic.bin`（S-mode QEMU 平台 OpenSBI 固件）
 - `-Dqemu=/path/to/qemu-system-riscv64`
-- `-Dduo-usb-net=ncm|rndis`（Duo USB gadget 网络功能，默认 `ncm`）
+- `-Dduo-usb-net=ncm|rndis`（Duo 64M/256M 共用的 USB gadget 网络功能，默认 `ncm`）
 
 ---
 
@@ -256,7 +289,7 @@ build.zig                 统一构建：mkfs / 用户程序 / fs.img / 内核 /
 kernel/
   start.zig               M-mode 与 S-mode 入口、SBI 定时器封装
   main.zig                内核初始化、CPU 在线统计、调度启动
-  platform.zig            编译期板级参数（QEMU / SG2002、时钟、USB 网络模式、网络默认值）
+  platform.zig            编译期板级参数（QEMU / CV1800B / SG2002、内存边界、USB 网络模式）
   memlayout.zig           内存与 MMIO 布局
   trap.zig                陷阱/中断分发、定时 tick、CPU 计时与网络/USB/控制台轮询
   console.zig             行规程（256 字节输入缓冲）
@@ -266,7 +299,7 @@ kernel/
     virtio.zig / virtio_disk.zig    QEMU 块设备
     virtio_net.zig        QEMU virtio-net（MMIO v2、MRG_RXBUF）
     nic.zig               网卡分发（virtio-net / DWC2）
-    dwc2_rndis.zig        SG2002 DWC2 设备控制器 + CDC-NCM 或 RNDIS gadget
+    dwc2_rndis.zig        CV1800B/SG2002 DWC2 设备控制器 + CDC-NCM 或 RNDIS gadget
     disk.zig / ramdisk.zig 块设备分发 / 内嵌 ramdisk
   net/
     net.zig               ARP / IPv4 / ICMP / UDP / TCP 服务端 / socket / DHCP 接入
@@ -287,9 +320,12 @@ tools/
   ssh_host_test.zig      主机原生 SSH 协议测试服务
   mkimage_riscv.py       生成 RISC-V Image、U-Boot FIT `boot.sd`、U-Boot `boot.scr`
   duo256m.dtb            从官方 v2.0.1 boot.sd 提取的 Duo 256M 设备树（供 FIT/bootm）
+  duo64-v1.dtb           从官方 V1.1.4 boot.sd 提取的 Duo 64M 设备树（V1 FIT 配置）
+  duo64-v2.dtb           从官方 V2.0.1 boot.sd 提取的 Duo 64M 设备树（V2 FIT 配置）
   boot.cmd               手动 booti 脚本源
 docs/
   OFFICIAL_COMPLIANCE.md 对照官方文档的逐项合规排查与差异说明
+  DUO64.md               Duo 64M（CV1800B）硬件差异、内存边界、启动链、USB 网络、调试清单
   DUO256.md              Duo 256M 硬件细节、启动链、USB 网络、调试清单
   ARCHITECTURE.md        内核/网络/DHCP/NCM/SSH 设计与数据流
 mkfs/                    文件系统镜像生成器（按 basename 处理任意路径）
@@ -321,10 +357,11 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 - xv6 `usertests`（ReleaseSafe，完整运行含慢速测试）：**ALL TESTS PASSED**
 - `zig test kernel/net/rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/dhcp.zig`：全部通过
 - `zig build ssh-host-test` + OpenSSH 客户端：通过（含错误密码限制与失败后重连）
-- `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：生成 `boot.sd`（约 223 KiB FIT，内嵌 gzip 内核约 202 KiB）与 `Image`（约 8.9 MB）；已用 U-Boot `dumpimage -l` 验证 FIT 结构、默认配置名、内核/DTB 哈希，解包内核与 `Image`、解包 DTB 与 `tools/duo256m.dtb` 完全一致
-- `duo256` NCM 默认构建与 `-Dduo-usb-net=rndis` 构建均编译通过
+- `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：`zig-out/duo256/boot.sd`（约 223 KiB FIT，内嵌 gzip 内核约 202 KiB）与 `Image`（约 8.9 MB）；`dumpimage -l` 验证 FIT、默认配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`、哈希，解包内核与 `Image`、解包 DTB 与 `tools/duo256m.dtb` 逐字节一致；NCM（默认）与 `-Dduo-usb-net=rndis` 构建均通过
+- `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`：`zig-out/duo64/boot.sd`（约 243 KiB FIT，内嵌 gzip 内核约 202 KiB，外加 V1/V2 两份官方 DTB）与 `Image`（约 8.9 MB）；`dumpimage -l` 验证 FIT 含 `config-cv1800b_milkv_duo_sd`（默认）与 `config-cv1800b_milkv_duo_musl_riscv64_sd` 两个配置，解包内核与 `Image`、`fdt-1` 与 `tools/duo64-v1.dtb`、`fdt-2` 与 `tools/duo64-v2.dtb` 逐字节一致；NCM（默认）与 `-Dduo-usb-net=rndis` 构建均通过；默认 NCM 的 ELF `end=0x80a88330`（RNDIS 为 `0x80a88738`）位于 `phy_stop=0x83f40000` 之下，初始可管理 13,495 页（约 52.7 MiB）
+- `duo64`/`duo256` 共享同一网络、DHCP、NCM/RNDIS 与 SSH 实现，均含默认 NCM + DHCP 与可选 RNDIS（硬件实机通信尚未验证）
 - DHCP：单元测试通过；QEMU slirp `hostfwd udp` 调试日志确认内核收到 300 字节 DISCOVER 并生成 300 字节 OFFER（slirp 不回传广播回复，真实主机链路待硬件验证）
-- Duo 256M 实机：尚未验证（见 2.5 与 `docs/OFFICIAL_COMPLIANCE.md`）
+- Duo / Duo 256M 实机：尚未验证（见 2.6、`docs/DUO64.md`、`docs/DUO256.md` 与 `docs/OFFICIAL_COMPLIANCE.md`）
 
 ---
 
@@ -344,5 +381,5 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 - 本项目基于 [Sped0n/zv6](https://github.com/Sped0n/zv6)（MIT，xv6-riscv 的完整 Zig 重写）扩展而来，沿用了其内核骨架、C 用户程序与构建思路；上游 xv6 由 MIT 的 Frans Kaashoek、Robert Morris、Russ Cox 等人编写。
 - 新增部分（板级支持、网络栈、DHCP、NCM/RNDIS/DWC2、socket、SSH 服务端、ramdisk、常用命令、FIT 工具与测试）同样以 MIT 许可发布，见 `LICENSE`。
-- `tools/duo256m.dtb` 提取自 Milk-V 官方 Duo 256M SDK v2.0.1 镜像的 `boot.sd` 中的设备树（设备树源文件通常为 GPL-2.0 或 MIT 许可），仅用于满足 U-Boot `bootm` 对 FDT 的要求；内核不解析该 DTB。
+- `tools/duo256m.dtb` 提取自 Milk-V 官方 Duo 256M SDK v2.0.1 镜像的 `boot.sd`；`tools/duo64-v1.dtb` 与 `tools/duo64-v2.dtb` 分别提取自官方 Duo 64M SDK V1.1.4 与 V2.0.1 镜像的 `boot.sd`（设备树源文件通常为 GPL-2.0 或 MIT 许可），仅用于满足 U-Boot `bootm` 对 FDT 的要求；内核不解析这些 DTB。
 - 寄存器与协议细节参考了 Linux 主线内核（`drivers/usb/dwc2`、`drivers/phy/sophgo`、`drivers/clk/sophgo`、`drivers/usb/gadget/function/f_ncm.c`、`f_rndis.c`、`drivers/net/usb/cdc_ncm.c`、`rndis_host.c`）、U-Boot 镜像格式以及 OpenSSH/RFC 4251–4254、RFC 8731、RFC 2131 文档。

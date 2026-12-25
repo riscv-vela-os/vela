@@ -1,6 +1,6 @@
 //! RNDIS 1.0 protocol encoder/decoder (USB class-independent).
 //!
-//! Used by the SG2002 DWC2 gadget driver (`driver/dwc2_rndis.zig`).  The code
+//! Used by the CV1800B/SG2002 DWC2 gadget driver (`driver/dwc2_rndis.zig`).  The code
 //! is pure Zig with no hardware access so it can be unit-tested on the host
 //! with `zig test kernel/net/rndis.zig`.
 

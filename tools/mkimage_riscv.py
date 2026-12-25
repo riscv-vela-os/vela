@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Build artifacts for the Milk-V Duo 256M (U-Boot) boot flow.
+"""Build artifacts for the Milk-V Duo / Duo 256M (U-Boot) boot flow.
 
   mkimage_riscv.py image   kernel.elf Image
   mkimage_riscv.py bootscr boot.cmd  boot.scr
+  mkimage_riscv.py fit Image boot.sd "description" \
+      --config <config-name> <dtb> [--config <config-name> <dtb> ...] \
+      [--default <config-name>]
 
 `image` converts the ELF (linked at 0x80200040) into a RISC-V Linux-style
 flat Image: a 64-byte header at 0x80200000 whose code0 is `jal zero, +64`,
@@ -120,30 +123,51 @@ class FdtBuilder:
         return hdr + b"\0" * 16 + bytes(self.struct) + bytes(self.strings)
 
 
-def build_fit(image_path, dtb_path, out_path, config_name="config-sg2002_milkv_duo256m_musl_riscv64_sd"):
-    """Create a U-Boot FIT image (`boot.sd`) for the official Duo 256M flow.
+def build_fit(image_path, out_path, description, configs, default_name=None):
+    """Create a U-Boot FIT image (`boot.sd`) with one or more board configs.
 
-    Stock Duo 256M U-Boot (SDK v2) runs `sdboot`, loads `boot.sd` from the FAT
-    boot partition and calls `bootm` with the FIT configuration
-    `config-sg2002_milkv_duo256m_musl_riscv64_sd`.  The kernel is our flat
-    RISC-V Image (gzip-compressed) loaded at 0x80200000; its 64-byte header
-    jumps to _entry at 0x80200040.  The FDT is only required by U-Boot's
-    bootm plumbing (our kernel ignores it).
+    `configs` is a list of `(config_name, dtb_path)` pairs.  Each configuration
+    gets its own FDT subimage (`fdt-1`, `fdt-2`, ...) and references the common
+    gzip-compressed kernel (`kernel-1`).  The first configuration is the
+    default unless `default_name` says otherwise.
+
+    Stock Milk-V U-Boot's `sdboot` loads `boot.sd` from the FAT boot partition
+    and calls `bootm`; Milk-V Duo 64M images use
+    `config-cv1800b_milkv_duo_sd` (V1 SDK, recommended for 64M) or
+    `config-cv1800b_milkv_duo_musl_riscv64_sd` (V2 SDK).  Including both lets
+    one `boot.sd` work with either stock firmware generation.  Duo 256M uses
+    `config-sg2002_milkv_duo256m_musl_riscv64_sd`.
     """
+    if not configs:
+        die("fit requires at least one --config <name> <dtb>")
+    if not description:
+        die("empty FIT description")
+
     image = open(image_path, "rb").read()
-    dtb = open(dtb_path, "rb").read()
-    if dtb[:4] != b"\xd0\x0d\xfe\xed":
-        die("invalid device tree blob")
     if image[:4] != b"\x6f\x00\x00\x04":
         die("kernel Image does not start with the expected jump header")
     image_gz = gzip.compress(image, compresslevel=9, mtime=0)
     kernel_crc = zlib.crc32(image_gz) & 0xffffffff
-    fdt_hash = hashlib.sha256(dtb).digest()
+
+    seen = set()
+    parsed = []
+    for name, dtb_path in configs:
+        if not name or name in seen:
+            die("invalid or duplicate FIT configuration name: %r" % (name,))
+        seen.add(name)
+        dtb = open(dtb_path, "rb").read()
+        if dtb[:4] != b"\xd0\x0d\xfe\xed":
+            die("invalid device tree blob: " + dtb_path)
+        parsed.append((name, dtb))
+    if default_name is None:
+        default_name = parsed[0][0]
+    if default_name not in seen:
+        die("default configuration %r is not in configs" % (default_name,))
 
     f = FdtBuilder()
     f.begin("")
     f.prop_u32("timestamp", int(time.time()))
-    f.prop_str("description", "vela Milk-V Duo 256M FIT image")
+    f.prop_str("description", description)
     f.prop_u32("#address-cells", 1)
     f.begin("images")
     f.begin("kernel-1")
@@ -160,32 +184,59 @@ def build_fit(image_path, dtb_path, out_path, config_name="config-sg2002_milkv_d
     f.prop("value", struct.pack(">I", kernel_crc))
     f.end()
     f.end()
-    f.begin("fdt-1")
-    f.prop_str("description", "Milk-V Duo 256M device tree")
-    f.prop("data", dtb)
-    f.prop_str("type", "flat_dt")
-    f.prop_str("arch", "riscv")
-    f.prop_str("compression", "none")
-    f.begin("hash-1")
-    f.prop_str("algo", "sha256")
-    f.prop("value", fdt_hash)
-    f.end()
-    f.end()
+    for idx, (cfg_name, dtb) in enumerate(parsed, 1):
+        f.begin("fdt-%d" % idx)
+        f.prop_str("description", "Milk-V Duo device tree (%s)" % cfg_name)
+        f.prop("data", dtb)
+        f.prop_str("type", "flat_dt")
+        f.prop_str("arch", "riscv")
+        f.prop_str("compression", "none")
+        f.begin("hash-1")
+        f.prop_str("algo", "sha256")
+        f.prop("value", hashlib.sha256(dtb).digest())
+        f.end()
+        f.end()
     f.end()
     f.begin("configurations")
-    f.prop_str("default", config_name)
-    f.begin(config_name)
-    f.prop_str("description", "boot vela from Milk-V Duo 256M SD boot partition")
-    f.prop_str("kernel", "kernel-1")
-    f.prop_str("fdt", "fdt-1")
-    f.end()
+    f.prop_str("default", default_name)
+    for idx, (cfg_name, _) in enumerate(parsed, 1):
+        f.begin(cfg_name)
+        f.prop_str("description", "boot vela from Milk-V Duo SD boot partition (%s)" % cfg_name)
+        f.prop_str("kernel", "kernel-1")
+        f.prop_str("fdt", "fdt-%d" % idx)
+        f.end()
     f.end()
     f.end()
     fit = f.finish()
     with open(out_path, "wb") as fo:
         fo.write(fit)
-    print("mkimage_riscv: wrote %s (%d bytes FIT; kernel gzip %d bytes from %d; config %s)" % (
-        out_path, len(fit), len(image_gz), len(image), config_name))
+    print("mkimage_riscv: wrote %s (%d bytes FIT; kernel gzip %d bytes from %d; configs %s; default %s)" % (
+        out_path, len(fit), len(image_gz), len(image),
+        ",".join(name for name, _ in configs), default_name))
+
+
+def build_fit_cli(args):
+    if len(args) < 6:
+        die("usage: mkimage_riscv.py fit <Image> <boot.sd> <description> --config <name> <dtb> [--config ...] [--default <name>]")
+    image_path, out_path, description = args[0], args[1], args[2]
+    configs = []
+    default_name = None
+    i = 3
+    while i < len(args):
+        flag = args[i]
+        if flag == "--config":
+            if i + 2 >= len(args):
+                die("--config requires <name> <dtb>")
+            configs.append((args[i + 1], args[i + 2]))
+            i += 3
+        elif flag == "--default":
+            if i + 1 >= len(args):
+                die("--default requires <name>")
+            default_name = args[i + 1]
+            i += 2
+        else:
+            die("unknown fit option: " + flag)
+    build_fit(image_path, out_path, description, configs, default_name)
 
 
 def build_bootscr(cmd_path, out_path):
@@ -212,13 +263,13 @@ def build_bootscr(cmd_path, out_path):
 
 if __name__ == "__main__":
     if len(sys.argv) < 4:
-        die("usage: mkimage_riscv.py image <kernel.elf> <Image> | bootscr <boot.cmd> <boot.scr> | fit <Image> <dtb> <boot.sd>")
+        die("usage: mkimage_riscv.py image <kernel.elf> <Image> | bootscr <boot.cmd> <boot.scr> | fit <Image> <boot.sd> <description> --config <name> <dtb> ...")
     mode = sys.argv[1]
     if mode == "image" and len(sys.argv) == 4:
         build_image(sys.argv[2], sys.argv[3])
     elif mode == "bootscr" and len(sys.argv) == 4:
         build_bootscr(sys.argv[2], sys.argv[3])
-    elif mode == "fit" and len(sys.argv) == 5:
-        build_fit(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif mode == "fit":
+        build_fit_cli(sys.argv[2:])
     else:
         die("unknown mode or wrong argument count: " + mode)

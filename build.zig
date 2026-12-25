@@ -74,23 +74,27 @@ pub fn build(b: *std.Build) void {
         .abi = .none,
     });
 
-    // board selection: qemu (M-mode, default), qemu-sbi (S-mode + OpenSBI),
-    // or duo256 (Milk-V Duo 256M / SG2002, S-mode + embedded ramdisk).
+    // board selection: qemu (M-mode, default), qemu-sbi / qemu-ramdisk
+    // (S-mode + OpenSBI), duo64 (Milk-V Duo 64M / CV1800B), or duo256
+    // (Milk-V Duo 256M / SG2002).  Both Duo builds use S-mode, an embedded
+    // ramdisk and the CV1800B/SG2002 DWC2 USB gadget.
     const platform = b.option(
         []const u8,
         "platform",
-        "Target platform: qemu (default), qemu-sbi, qemu-ramdisk, or duo256",
+        "Target platform: qemu (default), qemu-sbi, qemu-ramdisk, duo64, or duo256",
     ) orelse "qemu";
-    const valid_platform = [_][]const u8{ "qemu", "qemu-sbi", "qemu-ramdisk", "duo256" };
+    const valid_platform = [_][]const u8{ "qemu", "qemu-sbi", "qemu-ramdisk", "duo64", "duo256" };
     var platform_ok = false;
     for (valid_platform) |p| {
         if (std.mem.eql(u8, p, platform)) platform_ok = true;
     }
     if (!platform_ok) {
-        std.debug.panic("unknown platform '{s}' (expected qemu, qemu-sbi or duo256)", .{platform});
+        std.debug.panic("unknown platform '{s}' (expected qemu, qemu-sbi, qemu-ramdisk, duo64 or duo256)", .{platform});
     }
     const s_mode = !std.mem.eql(u8, platform, "qemu");
-    const duo = std.mem.eql(u8, platform, "duo256");
+    const duo64 = std.mem.eql(u8, platform, "duo64");
+    const duo256 = std.mem.eql(u8, platform, "duo256");
+    const duo = duo64 or duo256;
     const embed_ramdisk = duo or std.mem.eql(u8, platform, "qemu-ramdisk");
     const kernel_base: u64 = if (s_mode) 0x80200000 else 0x80000000;
     const ssh_port = b.option(u16, "ssh-port", "Host TCP port forwarded to guest port 22 (default 2222)") orelse 2222;
@@ -357,7 +361,7 @@ pub fn build(b: *std.Build) void {
         const create_image_cmd = b.addRunArtifact(mkfs_exe);
         create_image_cmd.setCwd(b.path("."));
         // Write the generated image into the build cache and expose it as a
-        // proper generated LazyPath so the kernel can embed it (duo256 build).
+        // proper generated LazyPath so the kernel can embed it (Duo builds).
         const generated_image = create_image_cmd.addOutputFileArg("fs.img");
         image_output = generated_image;
         create_image_cmd.addFileArg(b.path("misc/README"));
@@ -427,7 +431,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = initcode_bin.getOutput(),
     });
 
-    // The Duo 256 has no virtio disk: embed the freshly built fs.img.
+    // The Duo boards have no virtio disk: embed the freshly built fs.img.
     if (embed_ramdisk) {
         kernel_module.addAnonymousImport("ramdisk", .{
             .root_source_file = image_output,
@@ -515,7 +519,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Duo 256M boot artifacts --------------------------------------------------
+    // Duo boot artifacts ------------------------------------------------------
     {
         if (duo) {
             const mkimg = b.addSystemCommand(&.{"python3"});
@@ -524,14 +528,29 @@ pub fn build(b: *std.Build) void {
             mkimg.addFileArg(kernel_bin_path);
             const image_file = mkimg.addOutputFileArg("Image");
 
-            // Official Duo 256M U-Boot flow: FIT image `boot.sd` loaded from
-            // the FAT boot partition by `sdboot`/`bootm`.
+            // Official Duo U-Boot flow: FIT image `boot.sd` loaded from the
+            // FAT boot partition by `sdboot`/`bootm`.  The Duo 64M image carries
+            // both the V1 SDK and V2 SDK configuration names/FDTs so one
+            // boot.sd works with either stock firmware generation.
             const mkfit = b.addSystemCommand(&.{"python3"});
             mkfit.addFileArg(b.path("tools/mkimage_riscv.py"));
             mkfit.addArg("fit");
             mkfit.addFileArg(image_file);
-            mkfit.addFileArg(b.path("tools/duo256m.dtb"));
             const fit_file = mkfit.addOutputFileArg("boot.sd");
+            if (duo64) {
+                mkfit.addArg("vela Milk-V Duo 64M FIT image");
+                mkfit.addArg("--config");
+                mkfit.addArg("config-cv1800b_milkv_duo_sd");
+                mkfit.addFileArg(b.path("tools/duo64-v1.dtb"));
+                mkfit.addArg("--config");
+                mkfit.addArg("config-cv1800b_milkv_duo_musl_riscv64_sd");
+                mkfit.addFileArg(b.path("tools/duo64-v2.dtb"));
+            } else {
+                mkfit.addArg("vela Milk-V Duo 256M FIT image");
+                mkfit.addArg("--config");
+                mkfit.addArg("config-sg2002_milkv_duo256m_musl_riscv64_sd");
+                mkfit.addFileArg(b.path("tools/duo256m.dtb"));
+            }
 
             const mkimg_scr = b.addSystemCommand(&.{"python3"});
             mkimg_scr.addFileArg(b.path("tools/mkimage_riscv.py"));
@@ -539,14 +558,15 @@ pub fn build(b: *std.Build) void {
             mkimg_scr.addFileArg(b.path("tools/boot.cmd"));
             const scr_file = mkimg_scr.addOutputFileArg("boot.scr");
 
-            const install_image = b.addInstallFileWithDir(image_file, .{ .custom = "duo" }, "Image");
-            const install_elf = b.addInstallFileWithDir(kernel_bin_path, .{ .custom = "duo" }, "kernel.elf");
-            const install_fit = b.addInstallFileWithDir(fit_file, .{ .custom = "duo" }, "boot.sd");
+            const out_dir = if (duo64) "duo64" else "duo256";
+            const install_image = b.addInstallFileWithDir(image_file, .{ .custom = out_dir }, "Image");
+            const install_elf = b.addInstallFileWithDir(kernel_bin_path, .{ .custom = out_dir }, "kernel.elf");
+            const install_fit = b.addInstallFileWithDir(fit_file, .{ .custom = out_dir }, "boot.sd");
             const mode_name = if (std.mem.eql(u8, duo_usb_net, "rndis")) "rndis" else "ncm";
-            const install_fit_named = b.addInstallFileWithDir(fit_file, .{ .custom = "duo" }, b.fmt("boot-{s}.sd", .{mode_name}));
-            const install_scr = b.addInstallFileWithDir(scr_file, .{ .custom = "duo" }, "boot.scr");
+            const install_fit_named = b.addInstallFileWithDir(fit_file, .{ .custom = out_dir }, b.fmt("boot-{s}.sd", .{mode_name}));
+            const install_scr = b.addInstallFileWithDir(scr_file, .{ .custom = out_dir }, "boot.scr");
 
-            const duo_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (boot.sd, Image, boot.scr, kernel.elf)");
+            const duo_step = b.step("duo-image", "Build Milk-V Duo (64M/256M) boot artifacts (boot.sd, Image, boot.scr, kernel.elf)");
             duo_step.dependOn(&install_image.step);
             duo_step.dependOn(&install_elf.step);
             duo_step.dependOn(&install_fit.step);
@@ -555,10 +575,10 @@ pub fn build(b: *std.Build) void {
             duo_step.dependOn(build_kernel_step);
         } else {
             const warn_cmd = b.addSystemCommand(&.{
-                "sh",                                                      "-c",
-                "echo 'duo-image requires -Dplatform=duo256' >&2; exit 1",
+                "sh",                                                                          "-c",
+                "echo 'duo-image requires -Dplatform=duo64 or -Dplatform=duo256' >&2; exit 1",
             });
-            const banner_step = b.step("duo-image", "Build Milk-V Duo 256M boot artifacts (requires -Dplatform=duo256)");
+            const banner_step = b.step("duo-image", "Build Milk-V Duo boot artifacts (requires -Dplatform=duo64 or -Dplatform=duo256)");
             banner_step.dependOn(&warn_cmd.step);
         }
     }

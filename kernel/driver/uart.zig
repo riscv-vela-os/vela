@@ -27,9 +27,9 @@ const lsr: u64 = 5; // Line Status Register
 const lsr_rx_ready: u8 = 1 << 0;
 const lsr_tx_idle: u8 = 1 << 5;
 
-// On the SG2002 the UART is a Synopsys DesignWare APB UART mapped with
+// On the CV1800B/SG2002 the UART is a Synopsys DesignWare APB UART mapped with
 // 32-bit registers at a 4-byte stride (reg-shift = 2).  On QEMU it is a plain
-// byte-wide 16550A.  QEMU ignores the baud divisor, the SG2002 boots with
+// byte-wide 16550A.  QEMU ignores the baud divisor, the Duo boards boot with
 // UART0 already configured by FSBL/U-Boot at 115200 8N1.
 inline fn regAddr(offset: u64) u64 {
     return memlayout.uart0 + (offset << platform.uart_reg_shift);

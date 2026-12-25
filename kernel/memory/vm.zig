@@ -213,7 +213,7 @@ pub const kvm = struct {
             rw_permission,
         );
 
-        // SG2002 USB gadget registers and USB PHY syscon (Duo only).
+        // CV1800B/SG2002 USB gadget registers and USB PHY syscon (Duo only).
         if (platform.use_dwc2_rndis) {
             kvm.map(
                 kpgtbl,

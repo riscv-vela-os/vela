@@ -1,5 +1,5 @@
         # 64-byte RISC-V Linux-style Image header, placed first in .text by the
-        # linker script when building for the Milk-V Duo 256M.  U-Boot's booti
+        # linker script when building for the Milk-V Duo / Duo 256M.  U-Boot's booti
         # jumps to the load address (0x80200000), executes code0 (jal +64) and
         # lands on _entry at 0x80200040.  tools/mkimage_riscv.py patches the
         # remaining fields (image_size, magic, ...) into the flat Image.

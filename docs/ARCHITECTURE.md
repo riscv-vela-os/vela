@@ -18,10 +18,10 @@
 |   fs: log fs, inode, pipe, File (inode|pipe|device|socket)    |
 |   net: socket table + TCP + ARP/IPv4/ICMP + NIC dispatch      |
 |   drivers: uart, plic, virtio-blk/ramdisk, virtio-net,        |
-|            dwc2_rndis (SG2002)                                 |
+|            dwc2_rndis (CV1800B/SG2002)                        |
 |   core: proc/scheduler/trap/vm/kmem/console                    |
 +--------------------------------------------------------------+
-| hardware / QEMU virt / Milk-V Duo 256M (SG2002)                |
+| hardware / QEMU virt / Milk-V Duo (CV1800B) & Duo 256M (SG2002)|
 +--------------------------------------------------------------+
 ```
 
@@ -29,47 +29,52 @@
 
 `kernel/platform.zig` 是唯一的编译期板级配置来源，`build.zig -Dplatform=` 将其写入 `build_options`：
 
-| 字段 | qemu | qemu-sbi | qemu-ramdisk | duo256 |
-|---|---|---|---|---|
-| `boot_s_mode` | false | true | true | true |
-| `use_sbi_timer` | false（Sstc `stimecmp`） | true | true | true |
-| `use_plic` | true（PLIC 中断） | false（轮询） | false（轮询） | false（轮询） |
-| `use_virtio_disk` | true | true | false（内嵌 ramdisk） | false（内嵌 ramdisk） |
-| `use_virtio_net` | true | true | true | false（DWC2 NCM 默认 / RNDIS 可选） |
-| `kernel_base` | 0x80000000 | 0x80200000 | 0x80200000 | 0x80200000 |
-| `uart_base` | 0x10000000 | 0x10000000 | 0x10000000 | 0x04140000 |
+| 字段 | qemu | qemu-sbi | qemu-ramdisk | duo64 | duo256 |
+|---|---|---|---|---|---|
+| 目标板/SoC | QEMU virt | QEMU virt | QEMU virt | Milk-V Duo / CV1800B | Milk-V Duo 256M / SG2002 |
+| `boot_s_mode` | false | true | true | true | true |
+| `use_sbi_timer` | false（Sstc `stimecmp`） | true | true | true | true |
+| `use_plic` | true（PLIC 中断） | false（轮询） | false（轮询） | false（轮询） | false（轮询） |
+| `use_virtio_disk` | true | true | false（内嵌 ramdisk） | false（内嵌 ramdisk） | false（内嵌 ramdisk） |
+| `use_virtio_net` | true | true | true | false（DWC2 NCM 默认 / RNDIS 可选） | false（DWC2 NCM 默认 / RNDIS 可选） |
+| `kernel_base` | 0x80000000 | 0x80200000 | 0x80200000 | 0x80200000 | 0x80200000 |
+| `phy_stop` | 0x88000000 | 0x88000000 | 0x88000000 | **0x83f40000** | 0x88000000 |
+| `uart_base` | 0x10000000 | 0x10000000 | 0x10000000 | 0x04140000 | 0x04140000 |
 
 ### 2.1 M-mode 入口（`platform=qemu`）
 
 `kernel/asm/entry.S` 用 `mhartid` 设置每 hart 启动栈后调用 `start()`；`startM()` 设置 `mstatus.MPP=S`、`mepc=main`、PMP、委托中断/异常、开启 Sstc（`menvcfg.STCE`、`stimecmp`），最后 `mret` 到 S-mode 的 `main()`。`trap` 直接用 PLIC 处理 UART/virtio-blk 中断，定时器用 `stimecmp` 产生 100 Hz tick。
 
-### 2.2 S-mode 入口（`qemu-sbi` / `qemu-ramdisk` / `duo256`）
+### 2.2 S-mode 入口（`qemu-sbi` / `qemu-ramdisk` / `duo64` / `duo256`）
 
 `kernel/asm/entry_s.S` 不触碰任何 M-mode CSR：
 
 - 将 U-Boot/OpenSBI 传入的 `a0`（hartid）保存到 `tp`，`a1`（DTB）忽略；
 - 设置每 hart 16 KiB 启动栈（`stack0`，`boot_stack_size = 16384`；不足 4 KiB 会覆盖 BSS，开发中曾因此踩坑）；
 - 调用 `startS(hartid, dtb)`：设置 `satp=0`、`sie=STIE`、通过 SBI TIME 扩展（EID `0x54494D45`）写入第一个定时器，然后进入 `main()`；
-- `riscv.time`（`rdtime`）在 OpenSBI 下可用；定时器间隔由 `platform.tick_cycles` 决定（QEMU 10 MHz → 100000；SG2002 25 MHz → 250000，约 10 ms）。
+- `riscv.time`（`rdtime`）在 OpenSBI 下可用；定时器间隔由 `platform.tick_cycles` 决定（QEMU 10 MHz → 100000；CV1800B/SG2002 25 MHz → 250000，约 10 ms）。
 
-### 2.3 Duo 的 `Image` 引导格式
+### 2.3 Duo 的 `Image` 与 FIT `boot.sd` 引导格式
 
-Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
+Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；也可用 `booti` 手动加载 RISC-V Linux 风格平铺 `Image`：
 
 - 链接脚本把内核链接在 `0x80200000`，第一个 64 字节由 `kernel/asm/image_header.S` 占据（`.image_header` 段，`KEEP` 防止 `--gc-sections` 丢弃）；
 - 头部 `code0 = jal x0, +64`，`_entry` 位于 `0x80200040`；
 - `tools/mkimage_riscv.py image` 解析 ELF 的 PT_LOAD 段，把所有段（含 `.bss` 补零）拼成从 `0x80200000` 到最高 `paddr+p_memsz` 的连续镜像，并回填 `text_offset=0x200000`、`image_size`、version=2、`RISCV\0\0\0` 与 `RSC\x05`；
-- 结果 `zig-out/duo/Image` 约 8.9 MB（4 MiB 根文件系统 + 内核代码/数据/BSS），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
-- **官方启动流程 `boot.sd`（FIT）**：官方 Duo 256M U-Boot（SDK v2）的 `bootcmd=run sdboot` 从 FAT 分区加载 `boot.sd` 并用 `bootm` 启动，FIT 配置名为 `config-sg2002_milkv_duo256m_musl_riscv64_sd`。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成该 FIT：`kernel-1` 为 gzip 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希），`fdt-1` 为 `tools/duo256m.dtb`（官方 v2.0.1 `boot.sd` 提取的 DTB，sha256 哈希），根节点含 `timestamp`（U-Boot fit 工具要求）、`description` 与 `#address-cells`，`configurations` 中 `default` 指向上述配置名。`dumpimage -l` 可正常解析，解包内核/DTB 与原文件逐字节一致。
+- 结果 `zig-out/duo256/Image`、`zig-out/duo64/Image` 均约 8.9 MB（4 MiB 根文件系统 + 内核代码/数据/BSS），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
+- **官方启动流程 `boot.sd`（FIT）**：stock U-Boot 启动时从 FAT 分区加载 `boot.sd` 并用 `bootm` 启动（Duo 256M V2 默认 `bootcmd=run sdboot`；Duo 64M 的具体命令以固件环境为准）。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成 FIT，支持 `--config <name> <dtb>` 多个配置：
+  - Duo 256M（V2 SDK）：配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，`fdt-1` 为 `tools/duo256m.dtb`（官方 v2.0.1 `boot.sd` 提取）。
+  - Duo 64M：同时内嵌 V1 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1=tools/duo64-v1.dtb`，官方 V1.1.4 提取）与 V2 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2=tools/duo64-v2.dtb`，官方 V2.0.1 提取），共用 `kernel-1`，使同一个 `boot.sd` 兼容两代 stock U-Boot。
+  - 两种平台 `kernel-1` 均为 gzip 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；FDT 节点 type `flat_dt`、arch `riscv`、compression `none`、sha256 哈希；根节点含 `timestamp`（U-Boot fit 工具要求）、`description` 与 `#address-cells`，`configurations/default` 指向默认配置名。`dumpimage -l` 可正常解析，解包内核/DTB 与原文件逐字节一致。
 - 为什么链接在 `0x80200000` 而不是 `0x80200040`（历史经验）：当前 Zig 0.17-dev 自带 LLD 在非页对齐基址 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（`driver.ramdisk.image` 被静默丢弃，内核缩到约 1.4 MB 且根文件系统失效）。因此使用对齐基址 + `KEEP(*(.image_header))` 占位，由 Python 脚本回填头部字段。
 - 注意：不能用 0x80200040 作为链接基址——在当前 Zig 0.17-dev/LLD 组合下，未页对齐的基址会触发链接器丢弃/错位大 `.rodata`（ramdisk 数据），`ReleaseSafe` 下内核会变成 1.4 MB 且无根文件系统。保持 0x80200000 对齐基址 + 预留头部是刻意设计。
 
 ### 2.4 内存布局
 
-- `kernel/memlayout.zig`：QEMU UART/virtio/PLIC/CLINT；SG2002 UART0(0x04140000)、DWC2(0x04340000)、top syscon(0x03000000, 0x4000 映射覆盖 PHY/时钟门控/复位控制器)、PLIC(0x70000000)、CLINT(0x74000000)。
+- `kernel/memlayout.zig`：QEMU UART/virtio/PLIC/CLINT；CV1800B/SG2002 UART0(0x04140000)、DWC2(0x04340000)、top syscon(0x03000000, 0x4000 映射覆盖 PHY/时钟门控/复位控制器)、PLIC(0x70000000)、CLINT(0x74000000)。
 - 内核直接映射：
   - `[kernel_base, etext)`：RX（代码/只读数据）；
-  - `[etext, phy_stop)`：RW，`phy_stop=0x88000000`（128 MiB，Duo 256M 只用低 128 MiB，避开高地址 U-Boot/FDT/保留区）；
+  - `[etext, phy_stop)`：RW。`phy_stop` 按平台取值：QEMU/Duo 256M 为 `0x88000000`（128 MiB；Duo 256M 只管理下 128 MiB，避开高地址 U-Boot/FDT/RTOS 保留区）；**Duo 64M 为 `0x83f40000`**（63.25 MiB；排除顶部 `0x83f40000..0x84000000` 的 C906L FreeRTOS `fast_image` 与低 512 KiB 的 OpenSBI 保留区）。Duo 64M 的 `Image`/内核结束于约 `0x80a89000`，到 `phy_stop` 约 52.7 MiB 空闲页；
   - MMIO 设备页单独映射；
   - trampoline 页映射在最高虚拟地址，用户 trapframe 在其下方；每进程内核栈 4 页 + 1 页 guard（`kernel_stack_pages=4`），启动栈 16 KiB/CPU。
 - 每进程用户栈默认 3 页（`include/param.h USERSTACK=3`，`kernel/param.zig user_stack=3`）：Zig `ReleaseSafe` 编译的 `sshd` 在 Ed25519 签名栈帧下实测峰值约 8.5 KB（2 页 8 KB 会踩入 guard page）；4 页则会让 xv6 `usertests bigargtest` 失败（该测试依赖 31×400 字节参数放不进用户栈而 exec 失败）；3 页（12 KB）同时满足两者。
@@ -139,7 +144,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 
 ### 6.2 DWC2 + CDC-NCM / RNDIS（`driver/dwc2_rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/rndis.zig`）
 
-> 该驱动未在真实 Duo 256M 上验证。以下为实现依据与设计。构建选项 `-Dduo-usb-net=ncm`（默认，对齐官方 V1.1.2+ CDC-NCM 标准）或 `rndis`（兼容旧固件/驱动）；默认板端 IP 为 `192.168.42.1` 并运行 DHCP 服务器。
+> 该驱动未在真实 Duo（CV1800B）或 Duo 256M（SG2002）上验证。CV1800B 与 SG2002 的 UART/DWC2/USB2 PHY/时钟/复位布局相同（主线 Linux `cv180x.dtsi`、`phy-cv1800-usb2.c`、`clk-cv1800.c`），两份平台共用本驱动；官方 V1/V2 DTB 中 `usb@04340000` 额外列出了 `0x03006000` 区域，vendor U-Boot 仅在 `usb_utmi_rst` 标志时访问 `0x03006014`，当前驱动按主线 Linux 只使用 `syscon+0x48`、时钟门控与复位，实机若枚举失败可将该寄存器作为排查项。以下为实现依据与设计。构建选项 `-Dduo-usb-net=ncm`（默认，对齐官方 V1.1.2+ CDC-NCM 标准）或 `rndis`（兼容旧固件/驱动）；默认板端 IP 为 `192.168.42.1` 并运行 DHCP 服务器。
 
 - **默认 CDC-NCM 模式**：
   - 描述符（与 Linux `f_ncm` 对齐）：设备 `EF/02/01`；IAD `02/0D/00`；控制接口 `02/0D/00`，1 个中断 IN 端点 0x81（16 字节、bInterval 9）；功能描述符 Header(CDC 1.10)、Union(0→1)、Ethernet Networking（iMACAddress=字符串 4，`wMaxSegmentSize=1514`）、NCM（bcdNcmVersion 1.00，`bmNetworkCapabilities=ETH_FILTER`）；数据接口 class 0x0A protocol 0x01，altsetting 0 无端点、altsetting 1 为 Bulk IN 0x82 / Bulk OUT 0x02（高速 512、全速 64）；字符串 4 为 12 位 MAC 十六进制。
@@ -164,7 +169,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 - 总线事件：轮询 `GINTSTS` 的 `USBRST`（清地址、停用端点、复位 RNDIS/发送/接收状态、冲洗 FIFO、重新武装 EP0 SETUP）与 `ENUMDONE`（读 DSTS.ENUMSPD 决定 HS/FS 与 bulk MPS）。
 - RNDIS 控制协议（`rndis.zig`，纯逻辑，有主机单元测试）：处理 INITIALIZE(2)→INITIALIZE_CMPLT(52 字节，max transfer 4096、1 packet/transfer)、QUERY(4)→QUERY_CMPLT（支持 OID_GEN_SUPPORTED_LIST/HARDWARE_STATUS/MEDIA_*/MAXIMUM_FRAME_SIZE/LINK_SPEED/BLOCK_SIZE/VENDOR_ID/VENDOR_DESCRIPTION/CURRENT_PACKET_FILTER/MAXIMUM_TOTAL_SIZE/PHYSICAL_MEDIUM 与 OID_802_3_*；未知 OID 返回 NOT_SUPPORTED）、SET(5)→SET_CMPLT（记录 packet filter，接受多播列表）、RESET(6)→RESET_CMPLT、KEEPALIVE(8)→KEEPALIVE_CMPLT、HALT(3) 复位状态；缓冲区偏移按 RNDIS 规范相对 RequestId（消息偏移 8），QUERY_CMPLT 的 offset 固定为 16（数据从偏移 24 开始）。
 - 数据包头：`msg_type=1`、`msg_len=44+frame_len`、`data_offset=36`（从消息起点算，Linux 解析为 `8+offset=44`）、`data_len=frame_len`，与 Linux `rndis_host.c` 的 `rndis_tx_fixup/rx_fixup` 一致。
-- 待硬件验证的风险点见 `docs/DUO256.md`。
+- 待硬件验证的风险点见 `docs/DUO64.md`（CV1800B 内存边界/FIT 双配置/USB 通信）与 `docs/DUO256.md`（SG2002）。
 
 ## 7. SSH 服务
 
@@ -189,7 +194,7 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
 - 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSafe` 编译 Zig 模块（启用安全检查并 strip 调试符号）并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
 - 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像。
-- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`... fit Image tools/duo256m.dtb boot.sd` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`）；`... bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本；全部安装到 `zig-out/duo/`。
+- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`fit Image boot.sd <description> --config <config-name> <dtb> [--config ...]` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`；Duo 64M 带 V1/V2 两个配置，Duo 256M 单配置）；`bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本；全部安装到 `zig-out/duo64/` 或 `zig-out/duo256/`。
 - `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块。
 
 ## 9. 测试策略
@@ -198,4 +203,4 @@ Duo 使用 U-Boot `booti` 加载 RISC-V Linux 风格的平铺 `Image`：
 2. `zig build ssh-host-test` + 系统 `ssh`：在主机上验证 KEX、签名、加密、认证、exec/pty/窗口/关闭逻辑。
 3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe），覆盖 exec、pty、连续连接、`ps/free/df/uname/uptime/top`、shell 内建与 cwd 提示符，以及错误密码拒绝（6 次失败断开）与失败后重连。
 4. xv6 `usertests`：回归进程/内存/文件系统/管道语义；`USERSTACK=3` 是为同时满足 `bigargtest` 与 `ReleaseSafe` 编译的 `sshd`。
-5. Duo 硬件：按 `docs/DUO256.md` 的清单验证。
+5. Duo 硬件：按 `docs/DUO64.md`（CV1800B / 64 MiB / 双 FIT 配置）与 `docs/DUO256.md`（SG2002）的清单验证；`duo-image` 的 FIT 结构、配置名与解包内容可用 U-Boot `dumpimage -l`/`-T flat_dt` 校验。
