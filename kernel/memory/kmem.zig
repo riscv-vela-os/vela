@@ -102,7 +102,6 @@ pub fn alloc() !Page {
     return Error.OutOfMemory;
 }
 
-
 pub const MemStats = struct {
     total_pages: u64,
     free_pages: u64,

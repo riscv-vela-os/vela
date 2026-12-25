@@ -152,9 +152,10 @@ pub const dwc2_irq: u32 = 30;
 /// syscon block holding the USB2 PHY control register.
 pub const usbphy_syscon: u64 = 0x03000000;
 pub const usbphy_offset: u64 = 0x48;
-/// Clock gate / bypass controller (CLK_EN_*, CLK_BYP_*).
+/// Clock gate / bypass controller (CLK_EN_*, CLK_BYP_*).  CLK_BYP bits select
+/// the 25 MHz XTAL bypass when set; they must be 0 for PLL-derived clocks.
 pub const clk_base: u64 = 0x03002000;
-/// Reset controller (simple reset bits, 1 = asserted).
+/// Reset controller (Linux reset-simple active_low: 0 = asserted, 1 = released).
 pub const rst_base: u64 = 0x03003000;
 
 // ---------------------------------------------------------------------------

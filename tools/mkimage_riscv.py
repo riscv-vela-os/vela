@@ -4,6 +4,7 @@
   mkimage_riscv.py image   kernel.elf Image
   mkimage_riscv.py bootscr boot.cmd  boot.scr
   mkimage_riscv.py fit Image boot.sd "description" \
+      [--compression lzma|gzip] \
       --config <config-name> <dtb> [--config <config-name> <dtb> ...] \
       [--default <config-name>]
 
@@ -14,6 +15,7 @@ so U-Boot's flat copy leaves the kernel with a clean BSS.
 """
 import gzip
 import hashlib
+import lzma
 import struct
 import sys
 import time
@@ -123,17 +125,19 @@ class FdtBuilder:
         return hdr + b"\0" * 16 + bytes(self.struct) + bytes(self.strings)
 
 
-def build_fit(image_path, out_path, description, configs, default_name=None):
+def build_fit(image_path, out_path, description, configs, default_name=None,
+              compression="lzma"):
     """Create a U-Boot FIT image (`boot.sd`) with one or more board configs.
 
     `configs` is a list of `(config_name, dtb_path)` pairs.  Each configuration
     gets its own FDT subimage (`fdt-1`, `fdt-2`, ...) and references the common
-    gzip-compressed kernel (`kernel-1`).  The first configuration is the
-    default unless `default_name` says otherwise.
+    compressed kernel (`kernel-1`).  The first configuration is the default
+    unless `default_name` says otherwise.
 
-    Stock Milk-V U-Boot's `sdboot` loads `boot.sd` from the FAT boot partition
-    and calls `bootm`; Milk-V Duo 64M images use
-    `config-cv1800b_milkv_duo_sd` (V1 SDK, recommended for 64M) or
+    Stock Milk-V Duo 64M V1 U-Boot has `CONFIG_LZMA=y` and
+    `# CONFIG_GZIP is not set`, so LZMA (the official image format) is the
+    default and required for the V1 SDK; V2 also supports LZMA.  The Duo 64M
+    images use `config-cv1800b_milkv_duo_sd` (V1 SDK, recommended for 64M) or
     `config-cv1800b_milkv_duo_musl_riscv64_sd` (V2 SDK).  Including both lets
     one `boot.sd` work with either stock firmware generation.  Duo 256M uses
     `config-sg2002_milkv_duo256m_musl_riscv64_sd`.
@@ -142,12 +146,18 @@ def build_fit(image_path, out_path, description, configs, default_name=None):
         die("fit requires at least one --config <name> <dtb>")
     if not description:
         die("empty FIT description")
-
     image = open(image_path, "rb").read()
     if image[:4] != b"\x6f\x00\x00\x04":
         die("kernel Image does not start with the expected jump header")
-    image_gz = gzip.compress(image, compresslevel=9, mtime=0)
-    kernel_crc = zlib.crc32(image_gz) & 0xffffffff
+    if compression == "lzma":
+        # LZMA_Alone header identical to the official images: props=0x5d,
+        # dict=0x04000000, uncompressed size unknown (0xffffffffffffffff).
+        kernel_data = lzma.compress(image, format=lzma.FORMAT_ALONE, preset=9)
+    elif compression == "gzip":
+        kernel_data = gzip.compress(image, compresslevel=9, mtime=0)
+    else:
+        die("unsupported FIT kernel compression: " + compression)
+    kernel_crc = zlib.crc32(kernel_data) & 0xffffffff
 
     seen = set()
     parsed = []
@@ -171,12 +181,12 @@ def build_fit(image_path, out_path, description, configs, default_name=None):
     f.prop_u32("#address-cells", 1)
     f.begin("images")
     f.begin("kernel-1")
-    f.prop_str("description", "vela kernel Image (gzip)")
-    f.prop("data", image_gz)
+    f.prop_str("description", "vela kernel Image (" + compression + ")")
+    f.prop("data", kernel_data)
     f.prop_str("type", "kernel")
     f.prop_str("arch", "riscv")
     f.prop_str("os", "linux")
-    f.prop_str("compression", "gzip")
+    f.prop_str("compression", compression)
     f.prop_u32("load", 0x80200000)
     f.prop_u32("entry", 0x80200000)
     f.begin("hash-1")
@@ -210,17 +220,18 @@ def build_fit(image_path, out_path, description, configs, default_name=None):
     fit = f.finish()
     with open(out_path, "wb") as fo:
         fo.write(fit)
-    print("mkimage_riscv: wrote %s (%d bytes FIT; kernel gzip %d bytes from %d; configs %s; default %s)" % (
-        out_path, len(fit), len(image_gz), len(image),
+    print("mkimage_riscv: wrote %s (%d bytes FIT; kernel %s %d bytes from %d; configs %s; default %s)" % (
+        out_path, len(fit), compression, len(kernel_data), len(image),
         ",".join(name for name, _ in configs), default_name))
 
 
 def build_fit_cli(args):
     if len(args) < 6:
-        die("usage: mkimage_riscv.py fit <Image> <boot.sd> <description> --config <name> <dtb> [--config ...] [--default <name>]")
+        die("usage: mkimage_riscv.py fit <Image> <boot.sd> <description> [--compression lzma|gzip] --config <name> <dtb> [--config ...] [--default <name>]")
     image_path, out_path, description = args[0], args[1], args[2]
     configs = []
     default_name = None
+    compression = "lzma"
     i = 3
     while i < len(args):
         flag = args[i]
@@ -234,9 +245,14 @@ def build_fit_cli(args):
                 die("--default requires <name>")
             default_name = args[i + 1]
             i += 2
+        elif flag == "--compression":
+            if i + 1 >= len(args):
+                die("--compression requires lzma or gzip")
+            compression = args[i + 1]
+            i += 2
         else:
             die("unknown fit option: " + flag)
-    build_fit(image_path, out_path, description, configs, default_name)
+    build_fit(image_path, out_path, description, configs, default_name, compression)
 
 
 def build_bootscr(cmd_path, out_path):

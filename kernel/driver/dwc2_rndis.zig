@@ -19,6 +19,7 @@ const std = @import("std");
 const memlayout = @import("../memlayout.zig");
 const ncm = @import("../net/ncm.zig");
 const platform = @import("../platform.zig");
+const riscv = @import("../riscv.zig");
 const rndis = @import("../net/rndis.zig");
 
 const usb_ncm = platform.duo_usb_net == .ncm;
@@ -136,11 +137,13 @@ const DSTS_ENUMSPD_HS: u32 = 0;
 // endpoint control
 const DXEPCTL_EPENA: u32 = 1 << 31;
 const DXEPCTL_EPDIS: u32 = 1 << 30;
+const DXEPCTL_SETD0PID: u32 = 1 << 28;
 const DXEPCTL_SNAK: u32 = 1 << 27;
 const DXEPCTL_CNAK: u32 = 1 << 26;
 const DXEPCTL_STALL: u32 = 1 << 21;
 const DXEPCTL_EPTYPE_BULK: u32 = 2 << 18;
 const DXEPCTL_EPTYPE_INTERRUPT: u32 = 3 << 18;
+const DXEPCTL_DPID: u32 = 1 << 16;
 const DXEPCTL_USBACTEP: u32 = 1 << 15;
 fn DXEPCTL_TXFNUM(x: u32) u32 {
     return (x & 0xf) << 22;
@@ -207,7 +210,7 @@ const Ep0State = enum {
 
 var present: bool = false;
 var is_high_speed: bool = true;
-var bulk_mps: u32 = 64;
+var bulk_mps: u32 = 512;
 var configured: bool = false;
 var pending_config: u32 = 0;
 var config_change_pending: bool = false;
@@ -230,11 +233,14 @@ var rndis_resp_ready: bool = false;
 
 // NCM (CDC-NCM) state
 const ntb_in_max_default: u32 = 4096;
+const ncm_notify_mps: u32 = 16;
+const NcmNotifyStage = enum { idle, speed, connect, done };
 var ncm_alt: u8 = 0;
 var ncm_seq: u16 = 0;
 var ntb_in_size: u32 = ntb_in_max_default;
 var max_datagram_size: u16 = 1514;
 var ncm_packet_filter: u16 = 0;
+var ncm_notify_stage: NcmNotifyStage = .idle;
 
 // Bulk OUT (host -> device)
 var bulk_out_buf: [max_bulk_out]u8 = undefined;
@@ -248,6 +254,7 @@ var tx_count: usize = 0;
 var tx_active: bool = false;
 var tx_cur_len: usize = 0;
 var tx_cur_written: usize = 0;
+var tx_zlp_active: bool = false;
 
 // Configuration descriptor scratch buffer (built for the current speed).
 var desc_buf: [128]u8 = undefined;
@@ -269,11 +276,17 @@ inline fn wrPhys(addr: u64, value: u32) void {
     @as(*volatile u32, @ptrFromInt(addr)).* = value;
 }
 
-fn delay(loops: u32) void {
-    var i: u32 = 0;
-    while (i < loops) : (i += 1) {
-        asm volatile ("nop");
-    }
+fn delayUs(us: u64) void {
+    // Both CV1800B and SG2002 use a 25 MHz timebase (tick_cycles = 250000
+    // per 10 ms tick); derive ticks per microsecond from the platform value.
+    const ticks_per_us: u64 = platform.tick_cycles / 10_000;
+    if (ticks_per_us == 0) return;
+    const deadline = riscv.time.read() + us * ticks_per_us;
+    while (riscv.time.read() < deadline) {}
+}
+
+fn delayMs(ms: u64) void {
+    delayUs(ms * 1000);
 }
 
 fn waitRegClear(off: u32, mask: u32, max_iters: u32) bool {
@@ -328,6 +341,11 @@ fn flushFifos() void {
     _ = waitRegClear(GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_RXFFLSH, 200000);
 }
 
+fn flushTxFifo(fifo_num: u32) void {
+    wr(GRSTCTL, GRSTCTL_TXFNUM(fifo_num) | GRSTCTL_TXFFLSH);
+    _ = waitRegClear(GRSTCTL, GRSTCTL_TXFFLSH, 200000);
+}
+
 // ---------------------------------------------------------------------------
 // PHY / clocks / resets
 // ---------------------------------------------------------------------------
@@ -340,21 +358,24 @@ fn phyClockResetInit() void {
 
     wrPhys(clk_base + 0x04, rdPhys(clk_base + 0x04) | (0xF << 28));
     wrPhys(clk_base + 0x08, rdPhys(clk_base + 0x08) | 0x1);
-    // Select the FPLL bypass parent for the 125 MHz and 12 MHz USB clocks
-    // (CLK_BYP_0 bits 17 and 18), matching the 125 MHz/12 MHz PHY clocks.
-    wrPhys(clk_base + 0x30, rdPhys(clk_base + 0x30) | (0x3 << 17));
-    delay(10000);
+    // CLK_BYP_0 bits 17/18 are bypass selects: 1 selects the 25 MHz XTAL and
+    // 0 selects the FPLL divider path (FPLL 1500 MHz / 12 = 125 MHz,
+    // /125 = 12 MHz).  FSBL's sys_switch_all_to_pll() clears the bypass
+    // registers; keep them cleared so the USB PHY gets 125 MHz and 12 MHz.
+    wrPhys(clk_base + 0x30, rdPhys(clk_base + 0x30) & ~@as(u32, 0x3 << 17));
+    delayUs(100);
 
-    // Reset controller: bit id -> bank id/32, bit id%32; 1 = assert reset.
-    // RST_USB = 11 (bank 0), RST_COMBO_PHY0 = 58 (bank 1 bit 26).
+    // Reset controller (sophgo,cv1800b-reset is active-low per Linux
+    // reset-simple: writing 0 asserts, writing 1 releases).
+    // RST_USB = 11 (bank 0 / bit 11), RST_COMBO_PHY0 = 58 (bank 1 / bit 26).
     const usb_rst_addr = rst_base;
     const phy_rst_addr = rst_base + 4;
-    wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) | (1 << 11));
-    wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) | (1 << 26));
-    delay(20000);
     wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) & ~@as(u32, 1 << 11));
     wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) & ~@as(u32, 1 << 26));
-    delay(20000);
+    delayMs(1);
+    wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) | (1 << 11));
+    wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) | (1 << 26));
+    delayMs(1);
 
     // Top syscon USB PHY control (offset 0x48):
     //   bit1 = VBUS_POWER (clear for device mode)
@@ -365,7 +386,7 @@ fn phyClockResetInit() void {
     phy &= ~@as(u32, 1 << 1);
     phy |= (1 << 6) | (1 << 7);
     wrPhys(phy_addr, phy);
-    delay(20000);
+    delayMs(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,8 +492,11 @@ fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
         append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEE, 0x05, 0, 0, 0 });
         // NCM functional descriptor: NCM 1.00, capabilities = ETH_FILTER
         append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x01 });
-        // Interrupt IN notification endpoint (16-byte max packet, 32 ms)
-        append.bytes(out, &p, &.{ 7, 0x05, 0x81, 0x03, 16, 0, 9 });
+        // Interrupt IN notification endpoint (16-byte max packet, 32 ms:
+        // bInterval 9 at high speed = 2^8 * 125 us, 32 at full speed = 32 ms)
+        const notify_interval: u8 = if (high_speed) 9 else 32;
+        const notify_ep = [_]u8{ 7, 0x05, 0x81, 0x03, 16, 0, notify_interval };
+        append.bytes(out, &p, &notify_ep);
         // Data interface alternate setting 0 (no endpoints)
         append.bytes(out, &p, &.{ 9, 0x04, 1, 0, 0, 0x0A, 0x00, 0x01, 0 });
         // Data interface alternate setting 1 (two bulk endpoints)
@@ -786,7 +810,9 @@ fn handleSetup() void {
                         ncm_alt = alt;
                         if (alt == 1) {
                             configureDataEndpoints();
+                            startNcmNotify();
                         } else {
+                            stopNcmNotify();
                             disableDataEndpoints();
                         }
                     } else if (intf == 0 and alt != 0) {
@@ -804,9 +830,23 @@ fn handleSetup() void {
     if (req_type == class) {
         ctrl_is_class = true;
         if (!dir_in and wlength > 0) {
-            if (usb_ncm and req != 0x86 and req != 0x88) {
-                ep0Stall();
-                return;
+            if (usb_ncm) {
+                // SetNtbInputSize: spec 8-byte struct, Linux host sends 4
+                // (dwNtbInMaxSize); SetMaxDatagramSize is 2 bytes.
+                if (req == 0x86) {
+                    if (wlength != 4 and wlength != 8) {
+                        ep0Stall();
+                        return;
+                    }
+                } else if (req == 0x88) {
+                    if (wlength != 2) {
+                        ep0Stall();
+                        return;
+                    }
+                } else {
+                    ep0Stall();
+                    return;
+                }
             }
             // Control write with data stage (e.g. SEND_ENCAPSULATED_COMMAND,
             // NCM SetNtbInputSize).
@@ -876,8 +916,9 @@ fn armBulkOut() void {
     if (!dataEndpointsActive()) return;
     const size: u32 = max_bulk_out;
     const packets: u32 = (size + bulk_mps - 1) / bulk_mps;
+    const dpid = rd(DOEPCTL(2)) & DXEPCTL_DPID;
     wr(DOEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(size));
-    wr(DOEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    wr(DOEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | dpid | DXEPCTL_CNAK | DXEPCTL_EPENA);
 }
 
 fn disableEndpoint(ctl_off: u32) void {
@@ -894,31 +935,105 @@ fn disableEndpoint(ctl_off: u32) void {
     wr(ctl_off, ctrl);
 }
 
+fn parkNotifyEndpoint(mps: u32) void {
+    // Keep the interrupt IN endpoint active but not transferring.  Linux's
+    // dwc2 gadget sets USBACTEP/EPTYPE/MPS/TXFNUM and D0PID when enabling an
+    // endpoint, and sets EPENA only when a request is queued.
+    wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(mps) |
+        DXEPCTL_TXFNUM(1) | DXEPCTL_SETD0PID | DXEPCTL_SNAK);
+}
+
 fn configureDataEndpoints() void {
     if (!configured) return;
     bulk_out_len = 0;
     tx_active = false;
+    tx_zlp_active = false;
     tx_count = 0;
     tx_head = 0;
     tx_tail = 0;
+    // Reset both bulk endpoint data toggles to DATA0 when (re)activating the
+    // data interface alternate setting.
+    wr(DOEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) |
+        DXEPCTL_SETD0PID);
     armBulkOut();
-    // EP2 IN bulk: activated by the first transmit.
-    wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) | DXEPCTL_TXFNUM(2));
+    // EP2 IN bulk: configured with D0PID, activated by the first transmit.
+    wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) |
+        DXEPCTL_TXFNUM(2) | DXEPCTL_SETD0PID);
+    wr(DIEPINT(2), rd(DIEPINT(2)));
+    wr(DOEPINT(2), rd(DOEPINT(2)));
 }
 
 fn disableDataEndpoints() void {
     tx_active = false;
+    tx_zlp_active = false;
     tx_count = 0;
     tx_head = 0;
     tx_tail = 0;
     bulk_out_len = 0;
     disableEndpoint(DIEPCTL(2));
     disableEndpoint(DOEPCTL(2));
+    flushTxFifo(2);
+    wr(DIEPINT(2), rd(DIEPINT(2)));
+    wr(DOEPINT(2), rd(DOEPINT(2)));
+}
+
+fn armNcmNotifyPacket(data: []const u8) void {
+    const dpid = rd(DIEPCTL(1)) & DXEPCTL_DPID;
+    wr(DIEPTSIZ(1), DXEPTSIZ_MC(1) | DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(@intCast(data.len)));
+    wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(ncm_notify_mps) |
+        DXEPCTL_TXFNUM(1) | dpid | DXEPCTL_CNAK | DXEPCTL_EPENA);
+    writeFifoWords(1, data);
+}
+
+fn armNcmNotifyNext() void {
+    switch (ncm_notify_stage) {
+        .speed => {
+            var pkt: [16]u8 = undefined;
+            const bitrate: u32 = if (is_high_speed) 480_000_000 else 12_000_000;
+            const n = ncm.buildSpeedChange(&pkt, bitrate, bitrate);
+            armNcmNotifyPacket(pkt[0..n]);
+        },
+        .connect => {
+            var pkt: [8]u8 = undefined;
+            const n = ncm.buildNetworkConnection(&pkt, true);
+            armNcmNotifyPacket(pkt[0..n]);
+        },
+        else => {},
+    }
+}
+
+fn startNcmNotify() void {
+    if (!usb_ncm or !configured or ncm_alt != 1) return;
+    ncm_notify_stage = .speed;
+    armNcmNotifyNext();
+}
+
+fn stopNcmNotify() void {
+    ncm_notify_stage = .idle;
+    if (!usb_ncm or !configured) return;
+    disableEndpoint(DIEPCTL(1));
+    flushTxFifo(1);
+    wr(DIEPINT(1), rd(DIEPINT(1)));
+    parkNotifyEndpoint(ncm_notify_mps);
+}
+
+fn handleNcmNotifyComplete() void {
+    switch (ncm_notify_stage) {
+        .speed => {
+            ncm_notify_stage = .connect;
+            armNcmNotifyNext();
+        },
+        .connect => {
+            ncm_notify_stage = .done;
+        },
+        else => {},
+    }
 }
 
 fn applyConfiguration(cfg: u32) void {
     pending_config = 0;
-    const notify_mps: u32 = if (usb_ncm) 16 else 8;
+    ncm_notify_stage = .idle;
+    const notify_mps: u32 = if (usb_ncm) ncm_notify_mps else 8;
     if (cfg == 1) {
         configured = true;
         ncm_alt = 0;
@@ -928,9 +1043,11 @@ fn applyConfiguration(cfg: u32) void {
             max_datagram_size = 1514;
             ncm_packet_filter = 0;
         }
-        // EP1 IN: interrupt notification endpoint, parked in NAK.
-        wr(DIEPCTL(1), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_INTERRUPT | DXEPCTL_MPS(notify_mps) |
-            DXEPCTL_TXFNUM(1) | DXEPCTL_SNAK | DXEPCTL_EPENA);
+        // EP1 IN: interrupt notification endpoint, configured in NAK.
+        disableEndpoint(DIEPCTL(1));
+        flushTxFifo(1);
+        wr(DIEPINT(1), rd(DIEPINT(1)));
+        parkNotifyEndpoint(notify_mps);
         if (usb_ncm) {
             // CDC-NCM activates the bulk endpoints only when the host selects
             // alternate setting 1 of the data interface (SET_INTERFACE).
@@ -942,6 +1059,8 @@ fn applyConfiguration(cfg: u32) void {
         configured = false;
         ncm_alt = 0;
         disableEndpoint(DIEPCTL(1));
+        flushTxFifo(1);
+        wr(DIEPINT(1), rd(DIEPINT(1)));
         disableDataEndpoints();
     }
 }
@@ -995,7 +1114,7 @@ fn fillTxFifo() void {
 }
 
 fn startBulkTx() void {
-    if (tx_active or tx_count == 0 or !dataEndpointsActive()) return;
+    if (tx_active or tx_zlp_active or tx_count == 0 or !dataEndpointsActive()) return;
     const slot = &txq[tx_head];
     tx_cur_len = slot.len;
     tx_cur_written = 0;
@@ -1004,9 +1123,10 @@ fn startBulkTx() void {
         return;
     }
     const packets: u32 = @intCast((tx_cur_len + bulk_mps - 1) / bulk_mps);
-    wr(DIEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(@intCast(tx_cur_len)));
+    const dpid = rd(DIEPCTL(2)) & DXEPCTL_DPID;
+    wr(DIEPTSIZ(2), DXEPTSIZ_MC(1) | DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(@intCast(tx_cur_len)));
     wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) |
-        DXEPCTL_TXFNUM(2) | DXEPCTL_CNAK | DXEPCTL_EPENA);
+        DXEPCTL_TXFNUM(2) | dpid | DXEPCTL_CNAK | DXEPCTL_EPENA);
     tx_active = true;
     fillTxFifo();
 }
@@ -1021,20 +1141,40 @@ fn pollBulkTx() void {
     const ints = rd(DIEPINT(2));
     if (ints != 0) {
         wr(DIEPINT(2), ints);
-        if (ints & DXEPINT_XFERCOMPL != 0 and tx_active) {
-            tx_active = false;
-            popTx();
-            startBulkTx();
-            return;
-        }
         if (ints & DXEPINT_EPDISBLD != 0) {
             // Endpoint was disabled by a bus reset or configuration change.
             tx_active = false;
+            tx_zlp_active = false;
+        }
+        if (ints & DXEPINT_XFERCOMPL != 0) {
+            if (tx_zlp_active) {
+                tx_zlp_active = false;
+                popTx();
+                startBulkTx();
+                return;
+            }
+            if (tx_active) {
+                tx_active = false;
+                // Bulk transfers must end in a short packet.  If the data
+                // length is an exact multiple of bulk_mps, append a ZLP
+                // (matching Linux u_ether's req->zero behavior).
+                if (tx_cur_len % bulk_mps == 0) {
+                    tx_zlp_active = true;
+                    const dpid = rd(DIEPCTL(2)) & DXEPCTL_DPID;
+                    wr(DIEPTSIZ(2), DXEPTSIZ_MC(1) | DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(0));
+                    wr(DIEPCTL(2), DXEPCTL_USBACTEP | DXEPCTL_EPTYPE_BULK | DXEPCTL_MPS(bulk_mps) |
+                        DXEPCTL_TXFNUM(2) | dpid | DXEPCTL_CNAK | DXEPCTL_EPENA);
+                    return;
+                }
+                popTx();
+                startBulkTx();
+                return;
+            }
         }
     }
     if (tx_active) {
         fillTxFifo();
-    } else {
+    } else if (!tx_zlp_active) {
         startBulkTx();
     }
 }
@@ -1142,6 +1282,7 @@ fn handleBusReset() void {
     pending_config = 0;
     config_change_pending = false;
     tx_active = false;
+    tx_zlp_active = false;
     tx_count = 0;
     tx_head = 0;
     tx_tail = 0;
@@ -1155,6 +1296,13 @@ fn handleBusReset() void {
     ntb_in_size = ntb_in_max_default;
     max_datagram_size = 1514;
     ncm_packet_filter = 0;
+    ncm_notify_stage = .idle;
+    disableEndpoint(DIEPCTL(1));
+    disableEndpoint(DIEPCTL(2));
+    disableEndpoint(DOEPCTL(2));
+    wr(DIEPINT(1), rd(DIEPINT(1)));
+    wr(DIEPINT(2), rd(DIEPINT(2)));
+    wr(DOEPINT(2), rd(DOEPINT(2)));
     flushFifos();
     // Re-arm EP0 for the first GET_DESCRIPTOR after reset.
     ep0ArmSetup();
@@ -1191,7 +1339,7 @@ fn coreInit() void {
     _ = waitRegSet(GRSTCTL, GRSTCTL_AHBIDLE, 200000);
     wr(GRSTCTL, rd(GRSTCTL) | GRSTCTL_CSFTRST);
     _ = waitRegClear(GRSTCTL, GRSTCTL_CSFTRST, 200000);
-    delay(20000);
+    delayUs(100);
 
     // Force device mode; slave FIFO mode, no DMA, polled status.
     wr(GAHBCFG, 0);
@@ -1208,7 +1356,7 @@ fn coreInit() void {
         usbcfg &= ~GUSBCFG_PHYIF16;
     }
     wr(GUSBCFG, usbcfg);
-    delay(20000);
+    delayUs(100);
 
     // Program FIFO sizes.
     wr(GRXFSIZ, rx_fifo_words);
@@ -1230,15 +1378,23 @@ fn coreInit() void {
     // High-speed capable device, 1 endpoint-mismatch count (DWC2 requirement).
     wr(DCFG, DCFG_DEVSPD_HS | DCFG_EPMISCNT_1);
 
-    // Keep the soft disconnect asserted until EP0 is armed.
+    // DWC2 power-on programming done handshake: pulse PWRONPRGDONE after
+    // initializing the core registers (Linux dwc2_core_init / vendor U-Boot).
+    wr(DCTL, rd(DCTL) | DCTL_PWRONPRGDONE);
+    delayUs(10);
+    wr(DCTL, rd(DCTL) & ~DCTL_PWRONPRGDONE);
+
+    // Keep the soft disconnect asserted while arming EP0 and clearing global
+    // NAKs, hold it for at least 3 ms so the host sees a clean disconnect,
+    // then connect.
     wr(DCTL, rd(DCTL) | DCTL_SFTDISCON);
-    delay(100000);
+    delayMs(1);
 
     ep0ArmSetup();
 
     // Clear global NAKs, then connect.
     wr(DCTL, rd(DCTL) | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
-    delay(100000);
+    delayMs(3);
     wr(DCTL, rd(DCTL) & ~DCTL_SFTDISCON);
 }
 
@@ -1310,6 +1466,16 @@ pub fn poll(cb: *const fn (frame: []const u8) void) void {
     if (rd(DOEPINT(0)) != 0) {
         const ints = rd(DOEPINT(0));
         wr(DOEPINT(0), ints);
+    }
+    // NCM interrupt IN notification endpoint completion.
+    if (usb_ncm and configured) {
+        const notify_ints = rd(DIEPINT(1));
+        if (notify_ints != 0) {
+            wr(DIEPINT(1), notify_ints);
+            if (notify_ints & DXEPINT_XFERCOMPL != 0) {
+                handleNcmNotifyComplete();
+            }
+        }
     }
 
     handleRxFifo();

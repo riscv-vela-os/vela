@@ -14,6 +14,9 @@ const std = @import("std");
 pub const max_frame_len = 1514;
 pub const max_ntb = 4096;
 
+pub const notify_network_connection: u8 = 0x00;
+pub const notify_speed_change: u8 = 0x2a;
+
 const NTH16_SIGN: u32 = 0x484D434E; // "NCMH"
 const NDP16_NOCRC_SIGN: u32 = 0x304D434E; // "NCM0"
 const NDP16_CRC_SIGN: u32 = 0x314D434E; // "NCM1"
@@ -68,6 +71,33 @@ pub fn wrapFrame(frame: []const u8, seq: u16, out: []u8) ?usize {
 pub const Datagram = struct {
     data: []const u8,
 };
+
+/// Build a USB_CDC_NOTIFY_SPEED_CHANGE packet (8-byte header + 8-byte data).
+/// Linux `cdc_ncm` expects this before the connection notification.
+pub fn buildSpeedChange(out: *[16]u8, down_bps: u32, up_bps: u32) usize {
+    const b: []u8 = out;
+    @memset(b, 0);
+    b[0] = 0xA1; // bmRequestType: class, interface, device-to-host
+    b[1] = notify_speed_change;
+    // wValue = 0, wIndex = control interface 0
+    wr16le(b, 6, 8); // wLength = 8 bytes of speed data
+    wr32le(b, 8, down_bps);
+    wr32le(b, 12, up_bps);
+    return 16;
+}
+
+/// Build a USB_CDC_NOTIFY_NETWORK_CONNECTION packet (8-byte header).
+/// Linux `cdc_ncm` (FLAG_LINK_INTR) turns the host carrier on when it receives
+/// this notification with wValue = 1; without it usb0 stays NO-CARRIER.
+pub fn buildNetworkConnection(out: *[8]u8, connected: bool) usize {
+    const b: []u8 = out;
+    @memset(b, 0);
+    b[0] = 0xA1;
+    b[1] = notify_network_connection;
+    wr16le(b, 2, if (connected) 1 else 0); // wValue
+    // wIndex = 0, wLength = 0
+    return 8;
+}
 
 /// Parse an NTB16 block (host -> device) and collect up to out.len Ethernet
 /// datagrams.  Returns the number of datagrams found.  Malformed blocks or
@@ -172,4 +202,26 @@ test "ncm parse multi-datagram and NDP at end (Linux host style)" {
     try std.testing.expectEqual(@as(usize, 2), cnt);
     try std.testing.expectEqualSlices(u8, &f1, dg[0].data);
     try std.testing.expectEqualSlices(u8, &f2, dg[1].data);
+}
+
+test "ncm notification packets" {
+    var speed: [16]u8 = undefined;
+    const n = buildSpeedChange(&speed, 480_000_000, 480_000_000);
+    try std.testing.expectEqual(@as(usize, 16), n);
+    try std.testing.expectEqual(@as(u8, 0xA1), speed[0]);
+    try std.testing.expectEqual(@as(u8, notify_speed_change), speed[1]);
+    try std.testing.expectEqual(@as(u16, 0), rd16le(&speed, 2));
+    try std.testing.expectEqual(@as(u16, 0), rd16le(&speed, 4));
+    try std.testing.expectEqual(@as(u16, 8), rd16le(&speed, 6));
+    try std.testing.expectEqual(@as(u32, 480_000_000), std.mem.readInt(u32, speed[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 480_000_000), std.mem.readInt(u32, speed[12..16], .little));
+
+    var conn: [8]u8 = undefined;
+    const m = buildNetworkConnection(&conn, true);
+    try std.testing.expectEqual(@as(usize, 8), m);
+    try std.testing.expectEqual(@as(u8, 0xA1), conn[0]);
+    try std.testing.expectEqual(@as(u8, notify_network_connection), conn[1]);
+    try std.testing.expectEqual(@as(u16, 1), rd16le(&conn, 2));
+    try std.testing.expectEqual(@as(u16, 0), rd16le(&conn, 4));
+    try std.testing.expectEqual(@as(u16, 0), rd16le(&conn, 6));
 }

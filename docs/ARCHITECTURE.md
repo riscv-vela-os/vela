@@ -56,16 +56,16 @@
 
 ### 2.3 Duo 的 `Image` 与 FIT `boot.sd` 引导格式
 
-Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；也可用 `booti` 手动加载 RISC-V Linux 风格平铺 `Image`：
+Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可在支持 `booti` 的 U-Boot（例如手动/自定义构建）上加载：
 
 - 链接脚本把内核链接在 `0x80200000`，第一个 64 字节由 `kernel/asm/image_header.S` 占据（`.image_header` 段，`KEEP` 防止 `--gc-sections` 丢弃）；
 - 头部 `code0 = jal x0, +64`，`_entry` 位于 `0x80200040`；
 - `tools/mkimage_riscv.py image` 解析 ELF 的 PT_LOAD 段，把所有段（含 `.bss` 补零）拼成从 `0x80200000` 到最高 `paddr+p_memsz` 的连续镜像，并回填 `text_offset=0x200000`、`image_size`、version=2、`RISCV\0\0\0` 与 `RSC\x05`；
 - 结果 `zig-out/duo256/Image`、`zig-out/duo64/Image` 均约 8.9 MB（4 MiB 根文件系统 + 内核代码/数据/BSS），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
-- **官方启动流程 `boot.sd`（FIT）**：stock U-Boot 启动时从 FAT 分区加载 `boot.sd` 并用 `bootm` 启动（Duo 256M V2 默认 `bootcmd=run sdboot`；Duo 64M 的具体命令以固件环境为准）。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成 FIT，支持 `--config <name> <dtb>` 多个配置：
+- **官方启动流程 `boot.sd`（FIT）**：stock U-Boot 启动时从 FAT 分区加载 `boot.sd` 到 `uImage_addr=0x81400000` 并用 `bootm ${uImage_addr}#config-${FDT_NO}` 启动（vendor `cv180x-asic.h` 的 `sdboot`；`CONFIG_SYS_BOOTM_LEN=64 MiB`）。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成 FIT，支持 `--compression lzma|gzip`（默认 **lzma**）与 `--config <name> <dtb>` 多个配置：
   - Duo 256M（V2 SDK）：配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，`fdt-1` 为 `tools/duo256m.dtb`（官方 v2.0.1 `boot.sd` 提取）。
   - Duo 64M：同时内嵌 V1 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1=tools/duo64-v1.dtb`，官方 V1.1.4 提取）与 V2 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2=tools/duo64-v2.dtb`，官方 V2.0.1 提取），共用 `kernel-1`，使同一个 `boot.sd` 兼容两代 stock U-Boot。
-  - 两种平台 `kernel-1` 均为 gzip 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；FDT 节点 type `flat_dt`、arch `riscv`、compression `none`、sha256 哈希；根节点含 `timestamp`（U-Boot fit 工具要求）、`description` 与 `#address-cells`，`configurations/default` 指向默认配置名。`dumpimage -l` 可正常解析，解包内核/DTB 与原文件逐字节一致。
+  - 两种平台 `kernel-1` 均为 **LZMA** 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希，`LZMA_Alone` 头与官方镜像一致）；**关键约束**：Duo 64M V1.1.4 stock U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`，若 FIT 用 gzip 会在 `bootm` 解压阶段失败，因此统一使用 LZMA（V2 也启用 LZMA）。FIT 在 `uImage_addr=0x81400000` 加载，内核解压到 `0x80200000`，两者不重叠。FDT 节点 type `flat_dt`、arch `riscv`、compression `none`、sha256 哈希；根节点含 `timestamp`（U-Boot fit 工具要求）、`description` 与 `#address-cells`，`configurations/default` 指向默认配置名。`dumpimage -l` 可正常解析，解压 LZMA / 解包 DTB 与原文件逐字节一致。
 - 为什么链接在 `0x80200000` 而不是 `0x80200040`（历史经验）：当前 Zig 0.17-dev 自带 LLD 在非页对齐基址 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（`driver.ramdisk.image` 被静默丢弃，内核缩到约 1.4 MB 且根文件系统失效）。因此使用对齐基址 + `KEEP(*(.image_header))` 占位，由 Python 脚本回填头部字段。
 - 注意：不能用 0x80200040 作为链接基址——在当前 Zig 0.17-dev/LLD 组合下，未页对齐的基址会触发链接器丢弃/错位大 `.rodata`（ramdisk 数据），`ReleaseSafe` 下内核会变成 1.4 MB 且无根文件系统。保持 0x80200000 对齐基址 + 预留头部是刻意设计。
 
@@ -147,12 +147,14 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；也可用 `booti
 > 该驱动未在真实 Duo（CV1800B）或 Duo 256M（SG2002）上验证。CV1800B 与 SG2002 的 UART/DWC2/USB2 PHY/时钟/复位布局相同（主线 Linux `cv180x.dtsi`、`phy-cv1800-usb2.c`、`clk-cv1800.c`），两份平台共用本驱动；官方 V1/V2 DTB 中 `usb@04340000` 额外列出了 `0x03006000` 区域，vendor U-Boot 仅在 `usb_utmi_rst` 标志时访问 `0x03006014`，当前驱动按主线 Linux 只使用 `syscon+0x48`、时钟门控与复位，实机若枚举失败可将该寄存器作为排查项。以下为实现依据与设计。构建选项 `-Dduo-usb-net=ncm`（默认，对齐官方 V1.1.2+ CDC-NCM 标准）或 `rndis`（兼容旧固件/驱动）；默认板端 IP 为 `192.168.42.1` 并运行 DHCP 服务器。
 
 - **默认 CDC-NCM 模式**：
-  - 描述符（与 Linux `f_ncm` 对齐）：设备 `EF/02/01`；IAD `02/0D/00`；控制接口 `02/0D/00`，1 个中断 IN 端点 0x81（16 字节、bInterval 9）；功能描述符 Header(CDC 1.10)、Union(0→1)、Ethernet Networking（iMACAddress=字符串 4，`wMaxSegmentSize=1514`）、NCM（bcdNcmVersion 1.00，`bmNetworkCapabilities=ETH_FILTER`）；数据接口 class 0x0A protocol 0x01，altsetting 0 无端点、altsetting 1 为 Bulk IN 0x82 / Bulk OUT 0x02（高速 512、全速 64）；字符串 4 为 12 位 MAC 十六进制。
+  - 描述符（与 Linux `f_ncm` 对齐）：设备 `EF/02/01`；IAD `02/0D/00`；控制接口 `02/0D/00`，1 个中断 IN 端点 0x81（16 字节、32ms：高速 bInterval 9、全速 32）；功能描述符 Header(CDC 1.10)、Union(0→1)、Ethernet Networking（iMACAddress=字符串 4，`wMaxSegmentSize=1514`）、NCM（bcdNcmVersion 1.00，`bmNetworkCapabilities=ETH_FILTER`）；数据接口 class 0x0A protocol 0x01，altsetting 0 无端点、altsetting 1 为 Bulk IN 0x82 / Bulk OUT 0x02（高速 512、全速 64）；字符串 4 为 12 位 MAC 十六进制。
   - 控制请求：`GET_NTB_PARAMETERS(0x80)` 返回 28 字节 NTB 参数（仅 NTB16，In/Out MaxSize 4096，NDP divisor=4/remainder=0/alignment=4，OutMaxDatagrams=1）；`GET_NTB_FORMAT(0x83)`/`SET_NTB_FORMAT(0x84)`（仅 NTB16=0）；`GET_NTB_INPUT_SIZE(0x85)`/`SET_NTB_INPUT_SIZE(0x86, OUT 4 字节)`；`GET_MAX_DATAGRAM_SIZE(0x87)`/`SET_MAX_DATAGRAM_SIZE(0x88, OUT 2 字节)`；`GET_CRC_MODE(0x89)`/`SET_CRC_MODE(0x8A)`（仅无 CRC=0）；`SET_ETHERNET_PACKET_FILTER(0x21)`；标准 `SET_INTERFACE` 切数据接口 alt 0/1 时才启用/停用 bulk 端点（`GET_INTERFACE` 返回当前 alt）。
-  - 数据路径（`ncm.zig`）：NTB16 无 CRC。发送时 `wrapFrame` 生成 12 字节 NTH16（signature `NCMH`、header len 12、sequence、block length、wNdpIndex=12）+ 16 字节 NDP16（signature `NCM0`、wLength 16、next=0、一条 datagram 项 + 零终止项）+ 28 字节偏移处的 Ethernet 帧，block 长度按 4 字节补齐；接收时 `parse` 读取 NTH16/NDP16（支持 NDP 位于数据前或数据后、多 datagram、多个 NDP 链），校验索引/长度并回调网络栈。Linux `cdc_ncm` 收到 OFFER/数据即通过 NCM 驱动正常交互。
+  - 数据路径（`ncm.zig`）：NTB16 无 CRC。发送时 `wrapFrame` 生成 12 字节 NTH16（signature `NCMH`、header len 12、sequence、block length、wNdpIndex=12）+ 16 字节 NDP16（signature `NCM0`、wLength 16、next=0、一条 datagram 项 + 零终止项）+ 28 字节偏移处的 Ethernet 帧，block 长度按 4 字节补齐；接收时 `parse` 读取 NTH16/NDP16（支持 NDP 位于数据前或数据后、多 datagram、多个 NDP 链），校验索引/长度并回调网络栈。
+  - 主机 carrier/通知：Linux `cdc_ncm` 带 `FLAG_LINK_INTR`，USB 探测后先把 carrier 置 OFF，只有收到 EP1 中断通知才 UP。设备在数据接口 alt 1 启用后依次发送 `USB_CDC_NOTIFY_SPEED_CHANGE`（16 字节：header + DL/UL bitrate）与 `USB_CDC_NOTIFY_NETWORK_CONNECTION`（8 字节，wValue=1），随后按完成中断继续；alt 0 或重配时禁用/冲洗 EP1 并重置状态。
+  - 端点细节：EP2 OUT/IN 在 alt 1 时用 `SETD0PID` 重置数据 toggle；bulk IN 若 NTB 长度为 `bulk_mps` 整数倍则追加一个独立 ZLP（`DIEPTSIZ.PKTCNT=1/XFERSIZE=0`，MC=1），否则主机 URB（rx_max=4096）不会结束；EP0 控制写入/查询保持 FIFO 模式。
 
-- 初始化：使能 USB 时钟门控（CLK_EN_1 bit28–31、CLK_EN_2 bit0）并选择 FPLL bypass（CLK_BYP_0 bit17/18）；通过复位控制器（`0x03003000`）对 RST_COMBO_PHY0(58) 与 RST_USB(11) 断言后释放；top syscon `0x48` 设置 `ID_OVERWRITE_EN|ID_OVERWRITE_MODE(device)` 并清 `VBUS_POWER`。
-- DWC2 核心：AHB 空闲等待 → 软复位 → 强制设备模式（GUSBCFG.FDMOD，TOUTCAL=7，按 GHWCFG4 选择 UTMI 8/16 位）→ GAHBCFG=0（FIFO/slave 模式，无 DMA、无中断）→ FIFO 划分（RX 1024 字、EP0 NP-TX 64 字、EP1 32 字、EP2 256 字）→ GDFIFOCFG/清中断/DAINTMSK=0 → DCFG=HS+EPMISCNT(1) → DCTL.SFTDISCON → 预置 EP0 SETUP 请求 → 清全局 NAK → 清 SFTDISCON 连接主机。
+- 初始化：使能 USB 时钟门控（CLK_EN_1 bit28–31、CLK_EN_2 bit0），**清零** `CLK_BYP_0` bit17/18 选择 FPLL 分频路径（FPLL 1500MHz/12=125MHz、/125=12MHz；置 1 会旁路到 25MHz 晶振，FSBL `sys_switch_all_to_pll()` 亦清零该寄存器）；对 `RST_COMBO_PHY0(58)` 与 `RST_USB(11)` 按 **active-low** 先写 0 断言约 1ms、再写 1 释放（Linux `reset-simple` 对 `sophgo,cv1800b-reset` 使用 `reset_active_low`）；top syscon `0x48` 设置 `ID_OVERWRITE_EN|ID_OVERWRITE_MODE(device)` 并清 `VBUS_POWER`。
+- DWC2 核心：AHB 空闲等待 → 软复位 → 强制设备模式（GUSBCFG.FDMOD，TOUTCAL=7，按 GHWCFG4 选择 UTMI 8/16 位）→ GAHBCFG=0（FIFO/slave 模式，无 DMA、无中断）→ FIFO 划分（RX 1024 字、EP0 NP-TX 64 字、EP1 32 字、EP2 256 字）→ GDFIFOCFG/清中断/DAINTMSK=0 → DCFG=HS+EPMISCNT(1) → 脉冲 `DCTL.PWRONPRGDONE`（置 1 约 10us 后清 0）→ `DCTL.SFTDISCON` → 预置 EP0 SETUP 请求 → 清全局 NAK → 保持 SFTDISCON 至少 3ms 再清 `SFTDISCON` 连接主机。
 - **RNDIS 模式**（`-Dduo-usb-net=rndis`）：端点与描述符（模仿 Linux `g_ether` RNDIS）：
   - 设备类 `EF/02/01`（IAD），VID:PID `0525:A4A2`；
   - IAD（CDC/06/00）+ 控制接口（class 02/02/FF，1 个中断 IN 端点 EP1 0x81，8 字节）+ Header/CallMgmt/ACM/Union 功能描述符 + 数据接口（class 0A，2 个批量端点 EP2 IN 0x82 / EP2 OUT 0x02）；
@@ -194,7 +196,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；也可用 `booti
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
 - 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSafe` 编译 Zig 模块（启用安全检查并 strip 调试符号）并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
 - 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像。
-- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`fit Image boot.sd <description> --config <config-name> <dtb> [--config ...]` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`；Duo 64M 带 V1/V2 两个配置，Duo 256M 单配置）；`bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本；全部安装到 `zig-out/duo64/` 或 `zig-out/duo256/`。
+- `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`fit Image boot.sd <description> --compression lzma --config <config-name> <dtb> [--config ...]` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`；Duo 64M 带 V1/V2 两个配置，Duo 256M 单配置；LZMA 是 V1 stock U-Boot 兼容必需，因 V1 禁用 GZIP）；`bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本（仅支持 legacy script 的 U-Boot；Duo 64M V1 禁用 booti/legacy/source）；全部安装到 `zig-out/duo64/` 或 `zig-out/duo256/`。
 - `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块。
 
 ## 9. 测试策略

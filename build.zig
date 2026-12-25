@@ -551,6 +551,10 @@ pub fn build(b: *std.Build) void {
                 mkfit.addArg("config-sg2002_milkv_duo256m_musl_riscv64_sd");
                 mkfit.addFileArg(b.path("tools/duo256m.dtb"));
             }
+            // Stock Duo 64M V1 U-Boot has CONFIG_LZMA=y but GZIP disabled;
+            // LZMA also matches the official images and works on V2.
+            mkfit.addArg("--compression");
+            mkfit.addArg("lzma");
 
             const mkimg_scr = b.addSystemCommand(&.{"python3"});
             mkimg_scr.addFileArg(b.path("tools/mkimage_riscv.py"));

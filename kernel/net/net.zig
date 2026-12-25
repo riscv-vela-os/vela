@@ -756,7 +756,7 @@ fn ipInput(pkt: []const u8) void {
     switch (proto) {
         ip_proto_icmp => icmpInput(src_ip, payload),
         ip_proto_tcp => tcpInput(src_ip, payload),
-        ip_proto_udp => udpInput(src_ip, payload),
+        ip_proto_udp => udpInput(src_ip, dst_ip, payload),
         else => {},
     }
 }
@@ -835,13 +835,15 @@ fn sendUdp(dst_ip: [4]u8, sport: u16, dport: u16, payload: []const u8) void {
     ipTransmit(dst_ip, total);
 }
 
-fn udpInput(src_ip: [4]u8, seg: []const u8) void {
+fn udpInput(src_ip: [4]u8, dst_ip: [4]u8, seg: []const u8) void {
     if (seg.len < 8) return;
     const sport = rd16(seg, 0);
     const dport = rd16(seg, 2);
     const ulen: usize = rd16(seg, 4);
     if (ulen < 8 or ulen > seg.len) return;
-    if (!udpChecksumValid(src_ip, our_ip, seg[0..ulen])) return;
+    // The pseudo-header uses the actual IPv4 destination (e.g.
+    // 255.255.255.255 for DHCP broadcasts), not always our unicast IP.
+    if (!udpChecksumValid(src_ip, dst_ip, seg[0..ulen])) return;
 
     if (dport == 67) {
         // DHCP server: mirrors the official Milk-V usb0 dnsmasq setup

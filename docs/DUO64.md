@@ -18,7 +18,7 @@
 | CLINT / timebase | `0x74000000`，25 MHz（S-mode 通过 SBI TIME） | 同左 |
 | PLIC | `0x70000000`（T-Head 变体，本内核轮询，不使用） | 同左 |
 | DWC2 USB OTG | `0x04340000`，IRQ 30，DWC_otg 4.20a 设备模式 | 同左 |
-| USB2 PHY / 时钟 / 复位 | top syscon `0x03000000+0x48`；`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18；`RST_USB=11`、`RST_COMBO_PHY0=58` | 同左（CV1800B 与 SG2002 共用 `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c`） |
+| USB2 PHY / 时钟 / 复位 | top syscon `0x03000000+0x48`；`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18 **清 0**（FPLL 1500MHz/12=125MHz、/125=12MHz；置 1 为 25MHz 旁路）；`RST_USB=11`、`RST_COMBO_PHY0=58` 为 active-low（写 0 断言、写 1 释放） | 同左（CV1800B 与 SG2002 共用 `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c` / `reset-simple.c`） |
 | 启动切换 | 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 切换；始终由 RISC-V C906 启动 | pin 35 Boot-Switch 短接 GND 可切到 Cortex-A53 |
 | 根文件系统 | 无 SDHCI 驱动；`fs.img`（4 MiB）内嵌内核，可写但掉电丢失 | 同左 |
 
@@ -50,21 +50,21 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
    -> sdboot/load boot.sd -> bootm
         FIT config-cv1800b_milkv_duo_sd        (V1, fdt-1)
         or config-cv1800b_milkv_duo_musl_riscv64_sd (V2, fdt-2)
-             -> kernel-1 gzip decompress to 0x80200000
+             -> kernel-1 LZMA decompress to 0x80200000
              -> Image header jal +64 -> _entry 0x80200040 -> startS()
 ```
 
 ### 2.2 构建产物（`zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`）
 
-- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 243 KiB）**：FIT 镜像，包含：
-  - `kernel-1`：gzip 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；
+- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 194 KiB）**：FIT 镜像，包含：
+  - `kernel-1`：**LZMA** 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；官方 V1.1.4 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`，V2 也有 LZMA，因此必须用 LZMA（与官方 `boot.sd` 的 `LZMA_Alone` 头 `5d 00 00 00 04 ff..` 一致，不能改成 gzip）；
   - `fdt-1`：`tools/duo64-v1.dtb`（flat_dt、sha256）；
   - `fdt-2`：`tools/duo64-v2.dtb`（flat_dt、sha256）；
   - `configurations/default = "config-cv1800b_milkv_duo_sd"`，另有 `config-cv1800b_milkv_duo_musl_riscv64_sd`。
-  - 已用 U-Boot `dumpimage -l` 验证两个配置均能被解析；解包 `kernel-1` 与本地 `Image`、`fdt-1/2` 与 `tools/duo64-v1.dtb`/`duo64-v2.dtb` 逐字节一致。
+  - 已用 U-Boot `dumpimage -l` 验证两个配置均能被解析；解压 `kernel-1` 的 LZMA 数据与本地 `Image`、解包 `fdt-1/2` 与 `tools/duo64-v1.dtb`/`duo64-v2.dtb` 逐字节一致。
 - **`zig-out/duo64/boot-ncm.sd` / `boot-rndis.sd`**：按 `-Dduo-usb-net` 命名的同一 FIT 副本，便于同时保留两种 USB 网络模式。
 - **`zig-out/duo64/Image`**：RISC-V Linux 风格平铺镜像：64 字节头位于 `0x80200000`，`code0 = 0x0400006f (jal x0,+64)`，`text_offset=0x200000`，`image_size` 覆盖所有段与补零 BSS，magic `"RISCV\0\0\0"` + `"RSC\x05"`，入口 `0x80200040`；约 8.9 MB（含 4 MiB 根文件系统）。
-- **`zig-out/duo64/boot.scr`**：手动 `booti` 脚本（`mmc dev 0; load mmc 0:1 0x80200000 Image; booti 0x80200000 ${fdtcontroladdr}`）；stock U-Boot 默认不执行它。
+- **`zig-out/duo64/boot.scr`**：legacy U-Boot 脚本（`booti`）；**Duo 64M stock V1.1.4 U-Boot 禁用了 `CONFIG_CMD_BOOTI`、`CONFIG_LEGACY_IMAGE_FORMAT` 与 `CONFIG_CMD_SOURCE`**，因此该文件与 `Image` 不能用于 V1 stock U-Boot 的备用启动，仅适用于其他/自定义 U-Boot 或调试。
 - **`zig-out/duo64/kernel.elf`**：同一内核 ELF（入口 `0x80200040`），用于 `bootelf` / GDB 调试。
 - 链接基址仍为 `0x80200000`（`_entry=0x80200040`）。不能改成非页对齐基址：Zig 0.17-dev 的 LLD 在非页对齐 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（ramdisk 被静默丢弃，内核缩到 ~1.4 MB 且根文件系统失效）。
 
@@ -76,16 +76,16 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。p2 rootfs 不会被挂载。
 5. 主机连接 USB-C 后按第 4 节获取 `192.168.42.x` 地址并 `ssh root@192.168.42.1`（密码 `milkv`）。
 
-若自动启动异常，可在 U-Boot 串口命令行手动启动：
+若自动启动异常，可在 U-Boot 串口命令行手动加载同一 FIT（`uImage_addr = 0x81400000` 来自官方 `cvi_board_memmap.h`；不要加载到内核目标地址 `0x80200000`）：
 
 ```text
 mmc dev 0
-load mmc 0:1 0x80200000 Image
-booti 0x80200000 ${fdtcontroladdr}
+fatload mmc 0:1 0x81400000 boot.sd
+bootm 0x81400000#config-cv1800b_milkv_duo_sd            # V1 SDK
+bootm 0x81400000#config-cv1800b_milkv_duo_musl_riscv64_sd  # V2 SDK
 ```
 
-或 `load mmc 0:1 0x80200000 boot.sd; bootm 0x80200000#config-cv1800b_milkv_duo_sd`（V1）/
-`bootm 0x80200000#config-cv1800b_milkv_duo_musl_riscv64_sd`（V2）；具体命令以板上 U-Boot 为准，用 `mmc list` / `part list mmc 0` 确认设备与分区号。
+用 `mmc list` / `part list mmc 0` 确认设备与分区号。V1 stock U-Boot 没有 `booti`/legacy script（`CONFIG_CMD_BOOTI`、`CONFIG_LEGACY_IMAGE_FORMAT`、`CONFIG_CMD_SOURCE` 均未启用），无法用 `Image`/`boot.scr` 手动 `booti`；只能走 FIT `bootm`。
 
 ## 3. 内存边界（关键，避免破坏协处理器 RTOS）
 
@@ -109,7 +109,7 @@ CV1800B 的官方 DTB 与 SDK `memmap.py` 表明：
 
 - pin 16 = UART0 TX（接 USB-TTL 的 RX，白线）、pin 17 = UART0 RX（接 TX，绿线）、pin 18 = GND（黑线），3.3V TTL，115200 8N1，无流控。
 - 上电预期输出：FSBL/OpenSBI/U-Boot 日志 → 内核 `[INFO ]` 日志（`kmem`, `vm`, `trap`, `ramdisk`, `net`, `DWC2 ... gadget initialized`）→ `sshd: listening on port 22 (user root, password auth)` → `init: starting sh`，提示符 `root@vela:/# `。
-- 若内核无串口输出：先确认 U-Boot 能正常读到 `boot.sd`/`Image`（`md.b 0x80200000 0x40` 应看到 Image magic）；再按 [DUO256.md](DUO256.md) 第 3 节检查 UART0 时钟/引脚复用（本内核不重写分频）。
+- 若内核无串口输出：先确认 U-Boot 能正常 `fatload` 到 `boot.sd` 且 `bootm` 找到 `config-cv1800b_milkv_duo_sd`（V1）或 V2 配置（`md.b 0x81400000 0x40` 应看到 FIT/FDT magic `d0 0d fe ed`）；再按 [DUO256.md](DUO256.md) 第 3 节检查 UART0 时钟/引脚复用（本内核不重写分频）。
 
 ## 5. USB 网络（默认 CDC-NCM + DHCP，可选 RNDIS）
 
@@ -117,10 +117,11 @@ Duo 64M 与 Duo 256M 的 USB 硬件寄存器布局一致：
 
 - DWC2：`0x04340000`（DWC_otg 4.20a，设备模式，FIFO/slave 轮询）；
 - USB2 PHY：top syscon `0x03000000 + 0x48`（bit1 VBUS_POWER 清 0，bit6 ID_OVERWRITE_EN、bit7 ID_OVERWRITE_MODE=device 置 1）；
-- 时钟：`CLK_EN_1 (0x03002004)` bit28 AXI4_USB / bit29 APB_USB / bit30 USB_125M / bit31 USB_33K；`CLK_EN_2 (0x03002008)` bit0 USB_12M；`CLK_BYP_0 (0x03002030)` bit17/18 选择 FPLL bypass；
-- 复位：`RST_USB = 11`（bank0 bit11）、`RST_COMBO_PHY0 = 58`（bank1 bit26），写 1 断言、写 0 释放。
+- 时钟：`CLK_EN_1 (0x03002004)` bit28 AXI4_USB / bit29 APB_USB / bit30 USB_125M / bit31 USB_33K；`CLK_EN_2 (0x03002008)` bit0 USB_12M；`CLK_BYP_0 (0x03002030)` bit17/18 是旁路选择：**写 0** 选 FPLL 分频路径（FSBL `sys_switch_all_to_pll()` 将 BYPASS 寄存器清 0；FPLL 1500MHz /12 = 125MHz、/125 = 12MHz），写 1 会旁路到 25MHz 晶振导致 PHY 缺时钟；
+- 复位：`RST_USB = 11`（bank0 bit11）、`RST_COMBO_PHY0 = 58`（bank1 bit26）。Linux `reset-simple.c` 对 `sophgo,cv1800b-reset` 使用 `reset_simple_active_low`，因此**写 0 断言、写 1 释放**（vendor `reset_c906l()` 也是先清 0 再置 1）；初始化时先清 0 断言约 1ms，再置 1 释放；
+- DWC2 初始化补全：脉冲 `DCTL.PWRONPRGDONE`（置 1 约 10us 后清 0）；`DCTL.SFTDISCON` 保持到全局 NAK 清除后再延时 ≥3ms 才释放；EP2 激活/切换 alt 时用 `SETD0PID` 重置数据 toggle；bulk IN 数据长度为 `bulk_mps` 整数倍时追加 ZLP；NCM 通知端点（EP1 0x81，MPS 16，bInterval 高速 9 / 全速 32）在主机选用数据接口 alt 1 后依次发送 `USB_CDC_NOTIFY_SPEED_CHANGE` 与 `USB_CDC_NOTIFY_NETWORK_CONNECTION`（wValue=1）——Linux `cdc_ncm` 的 `FLAG_LINK_INTR` 依赖它把 `usb0` carrier 置为 UP，否则无法自动 DHCP。
 
-依据：主线 Linux `cv180x.dtsi`（CV1800B/SG2000 共用）、`phy-cv1800-usb2.c`、`clk-cv1800.c`、`include/dt-bindings/{clock,reset}/sophgo,cv1800.h`；官方 V1/V2 DTB 中 `usb@04340000` 与互相兼容。固件/驱动版本差异：vendor DTB 的 `usb` 节点额外列出 `0x03006000`（长度 `0x58`）寄存器区，vendor U-Boot 在 `usb_utmi_rst` 标志置位时才会访问 `0x03006014`；主线 Linux 驱动与我们的驱动目前只使用 `syscon+0x48`、时钟门控与复位，不访问该区。若实机枚举失败，可把检查 `0x03006014`（UTMI reset 相关）作为排查项（未验证，勿盲写）。
+依据：主线 Linux `cv180x.dtsi`（CV1800B/SG2000 共用）、`phy-cv1800-usb2.c`、`clk-cv1800.c`、`reset-simple.c`、`include/dt-bindings/{clock,reset}/sophgo,cv1800.h`；官方 V1/V2 DTB 中 `usb@04340000` 互相兼容。固件/驱动版本差异：vendor DTB 的 `usb` 节点额外列出 `0x03006000`（长度 `0x58`）寄存器区，vendor U-Boot 在 `usb_utmi_rst` 标志置位时才会访问 `0x03006014`；主线 Linux 驱动与我们的驱动目前只使用 `syscon+0x48`、时钟门控与复位，不访问该区。若实机枚举失败，可把检查 `0x03006014`（UTMI reset 相关）作为排查项（未验证，勿盲写）。
 
 网络协议与 Duo 256M 完全相同：
 
@@ -138,11 +139,11 @@ ssh root@192.168.42.1      # root / milkv
 ## 6. 待硬件验证清单
 
 1. **官方启动流程**：用 V1.1.4 或 V2.0.1 官方 Duo 64M 镜像 + 替换 `boot.sd`；串口日志确认 U-Boot `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并成功加载/解压 `kernel-1`、FDT。
-2. **内存边界**：`kmem` 日志显示 `to 0x83f40000`、`13495 pages claimed`；确认未影响第二颗 C906L/RTOS（若板上有运行 RTOS，应仍正常）；运行 `free` 查看约 52 MiB 总量/空闲变化。
+2. **内存边界**：`kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 因内核略大为 `13494 pages claimed`）；确认未影响第二颗 C906L/RTOS（若板上有运行 RTOS，应仍正常）；运行 `free` 查看约 52 MiB 总量/空闲变化。
 3. **UART0 控制台**：pin16/17/18 115200 8N1；若乱码检查 `reg-shift=2` 与 FSBL 配置。
 4. **定时器/SBI**：`uptime`、`sleep 1`、`top` 更新正常；SBI TIME EID `0x54494D45` 与 `rdtime` 正常（vendor OpenSBI 支持）。
 5. **DWC2 核心**：串口出现 `DWC2 core id 4f54xxxx` 与 `DWC2 NCM gadget initialized`；若 core id 为 `0`/`0xffffffff`，检查时钟门控/复位/PHY（`phyClockResetInit()`）。
-6. **USB 枚举（NCM 默认）**：主机 `dmesg`/`lsusb -v` 看到 `0525:a4a2` 且 `cdc_ncm`/`cdc_ether` 绑定；`SET_INTERFACE(1,1)` 后 bulk 端点启用；`GET_NTB_PARAMETERS` 等控制请求有响应。
+6. **USB 枚举（NCM 默认）**：主机 `dmesg`/`lsusb -v` 看到 `0525:a4a2` 且 `cdc_ncm`/`cdc_ether` 绑定；`SET_INTERFACE(1,1)` 后 bulk 端点启用并收到 EP1 `SPEED_CHANGE` + `NETWORK_CONNECTION(wValue=1)`（主机 `ip link` carrier UP/`LOWER_UP`）；`GET_NTB_PARAMETERS` 等控制请求有响应；bulk IN 整数倍 MPS 时应以 ZLP 结束。
 7. **DHCP + 通信**：主机自动获取 `192.168.42.x`；`ping 192.168.42.1` 通；`ssh root@192.168.42.1`（密码 `milkv`）成功；`top`/`ps`/`free`/`df` 正常；`ping` 触发 EP2 OUT→`ncm.parse`→ICMP→`ncm.wrapFrame`→EP2 IN。
 8. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建并覆盖 `boot.sd`，验证主机绑定 `rndis_host`、`INITIALIZE`/`SET` 控制请求、DHCP/ping/SSH。
 9. **异常排查参考**：若主机枚举到设备但无网络数据，抓包（`tcpdump -i usb0 -n`）确认 DHCP/ARP；检查 NTB16 解析、批量端点 MPS/FIFO；可按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志。
@@ -151,10 +152,10 @@ ssh root@192.168.42.1      # root / milkv
 
 - `PLATFORM=qemu-ramdisk tools/test-qemu.sh`：覆盖 S-mode/OpenSBI/SBI 定时器/轮询控制台/内嵌 ramdisk/virtio-net/SSH/DHCP 单元路径（与 Duo 共享软件路径，但不覆盖 DWC2/CV1800B 硬件）。
 - `zig test kernel/net/ncm.zig`、`rndis.zig`、`dhcp.zig`：协议编解码单元测试。
-- `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe` 后检查：
+- `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe` 后检查（`--compression lzma` 为默认；若 FIT 内出现 `gzip`，V1 U-Boot 会因 `CONFIG_GZIP` 未启用而失败）：
   - `readelf -h zig-out/duo64/kernel.elf` 入口 `0x80200040`；
   - `llvm-nm -n zig-out/duo64/kernel.elf | grep ' end$'` 应在 `0x83f40000` 以下（当前约 `0x80a89000`）；
-  - `dumpimage -l zig-out/duo64/boot.sd` 应显示默认配置 `config-cv1800b_milkv_duo_sd`、第二配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`、`kernel-1`、`fdt-1`、`fdt-2`。
+  - `dumpimage -l zig-out/duo64/boot.sd` 应显示默认配置 `config-cv1800b_milkv_duo_sd`、第二配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`、`kernel-1`（Compression: lzma compressed）、`fdt-1`、`fdt-2`。
 - 硬件日志：`-Dlog-level=debug` 打开 `net`/DHCP 调试日志；DWC2 可在 `kernel/driver/dwc2_rndis.zig` 临时加 `log.debug`。
 - 若需调整板级参数：`kernel/platform.zig` 中 `phy_stop`、`duo_usb_net`、`net_ip/net_mask/net_mac`；USB PHY/时钟/复位集中在 `dwc2_rndis.zig` 的 `phyClockResetInit()`。
 

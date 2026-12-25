@@ -666,7 +666,6 @@ pub fn dump() void {
     }
 }
 
-
 /// Table entry reported to user space by the procinfo() syscall.
 pub const ProcInfo = extern struct {
     pid: u32,
