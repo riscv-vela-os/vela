@@ -288,6 +288,9 @@ var rndis_resp_ready: bool = false;
 // NCM (CDC-NCM) state
 const ntb_in_max_default: u32 = 4096;
 const ncm_notify_mps: u32 = 16;
+// Host-side NCM interface MAC (iMACAddress string / GET_NET_ADDRESS).  It
+// must differ from platform.net_mac, which is the board's own Ethernet MAC.
+const ncm_host_mac = [6]u8{ 0x02, 0x52, 0x4e, 0x44, 0x53, 0x02 };
 const NcmNotifyStage = enum { idle, speed, connect, done };
 var ncm_alt: u8 = 0;
 var ncm_seq: u16 = 0;
@@ -494,13 +497,12 @@ fn buildStringDescriptor(index: u8, out: []u8) ?usize {
         // at a string containing the 12 uppercase hex digits of the *host*
         // interface's MAC.  It must differ from the board's own MAC used by
         // the Ethernet stack, otherwise the host and device share one MAC.
-        const host_mac = [6]u8{ 0x02, 0x52, 0x4e, 0x44, 0x53, 0x02 };
         const hex = "0123456789ABCDEF";
         const n = 12;
         if (2 + n * 2 > out.len) return null;
         out[0] = @intCast(2 + n * 2);
         out[1] = 0x03;
-        for (host_mac, 0..) |b, i| {
+        for (ncm_host_mac, 0..) |b, i| {
             out[2 + i * 4] = hex[b >> 4];
             out[3 + i * 4] = 0;
             out[4 + i * 4] = hex[b & 0xf];
@@ -558,8 +560,9 @@ fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
         // Union functional descriptor: master 0, slave 1
         append.bytes(out, &p, &.{ 5, 0x24, 0x06, 0x00, 0x01 });
         // Ethernet Networking functional descriptor: iMACAddress=4, no
-        // statistics, wMaxSegmentSize=1514, no multicast/power filters.
-        append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEE, 0x05, 0, 0, 0 });
+        // statistics, wMaxSegmentSize=1514 (0x05EA), no multicast/power
+        // filters.
+        append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0 });
         // NCM functional descriptor: NCM 1.00, capabilities = ETH_FILTER.
         // Do not advertise CRC_MODE because the NCM framing here is always
         // non-CRC (NDP16 signature "NCM0"); advertising CRC_MODE may make a
@@ -726,6 +729,10 @@ fn ncmControlIn(req: u8, wlength: u16, handled: *bool) void {
             std.mem.writeInt(u32, ctrl_buf[0..4], ntb_in_size, .little);
             ctrl_len = 4;
         },
+        0x81 => { // GET_NET_ADDRESS: host-side MAC
+            @memcpy(ctrl_buf[0..6], &ncm_host_mac);
+            ctrl_len = 6;
+        },
         0x87 => { // GET_MAX_DATAGRAM_SIZE
             std.mem.writeInt(u16, ctrl_buf[0..2], max_datagram_size, .little);
             ctrl_len = 2;
@@ -743,6 +750,12 @@ fn ncmControlIn(req: u8, wlength: u16, handled: *bool) void {
 
 fn ncmControlOutNoData(req: u8, wvalue: u16) bool {
     switch (req) {
+        0x40 => { // SET_ETHERNET_MULTICAST_FILTERS with no addresses
+            return wvalue == 0;
+        },
+        0x41 => { // SET_ETHERNET_PM_PATTERN_FILTER (not advertised)
+            return true;
+        },
         0x43 => { // USB_CDC_SET_ETHERNET_PACKET_FILTER
             ncm_packet_filter = wvalue;
             return true;
@@ -872,7 +885,7 @@ fn handleSetup() void {
             1, 3 => { // CLEAR_FEATURE / SET_FEATURE
                 ep0StatusIn();
             },
-            10 => { // SET_INTERFACE
+            11 => { // SET_INTERFACE (bRequest 0x0B; 10 is GET_INTERFACE)
                 if (usb_ncm) {
                     const intf: u8 = @truncate(windex);
                     const alt: u8 = @truncate(wvalue);
@@ -916,8 +929,10 @@ fn handleSetup() void {
         ctrl_is_class = true;
         if (!dir_in and wlength > 0) {
             if (usb_ncm) {
-                // SetNtbInputSize: spec 8-byte struct, Linux host sends 4
-                // (dwNtbInMaxSize); SetMaxDatagramSize is 2 bytes.
+                // SetNtbInputSize: spec 8-byte struct, Linux/macOS send 4
+                // (dwNtbInMaxSize); SetMaxDatagramSize is 2 bytes; the
+                // optional multicast-filter and SetNetAddress payloads are
+                // accepted and ignored.
                 if (req == 0x86) {
                     if (wlength != 4 and wlength != 8) {
                         ep0Stall();
@@ -925,6 +940,18 @@ fn handleSetup() void {
                     }
                 } else if (req == 0x88) {
                     if (wlength != 2) {
+                        ep0Stall();
+                        return;
+                    }
+                } else if (req == 0x40) {
+                    // EP0 OUT XFERSIZE is 7 bits; a real multicast list is
+                    // only a few 6-byte addresses.
+                    if (wlength > 127) {
+                        ep0Stall();
+                        return;
+                    }
+                } else if (req == 0x82) {
+                    if (wlength != 6) {
                         ep0Stall();
                         return;
                     }
