@@ -54,7 +54,7 @@
 
 1. **不运行 Linux / Buildroot rootfs**：本系统是独立 xv6 风格内核，不挂载官方 p2 ext4 rootfs；默认根文件系统为内嵌 4 MiB xv6 FS（掉电丢失）。官方 `fip.bin`（FSBL/OpenSBI/U-Boot）与 p2 分区在默认流程中不被修改、p2 不使用；仅当用户显式运行 `tools/make_persistent_sd.py --base ... --out ...` 生成新镜像时，p2 会被替换为 Vela 768 MiB 持久 FS（新镜像不保留 Linux rootfs；PIO SDHCI 真机尚未验证）。
 2. **不实现官方 `boot.sd` 的 Linux 内核**：我们替换 `boot.sd` 为可被同一 U-Boot `sdboot` 流程加载的 FIT 镜像；FIT 的配置名、架构、OS、加载/入口地址、压缩、哈希格式均满足 U-Boot `bootm`。
-3. **默认密码与主机密钥**：密码与官方一致为 `milkv`，但 SSH 主机密钥为固定演示密钥、不持久化；不是生产级安全配置。`sshd` 的加固与威胁边界见 [SECURITY.md](SECURITY.md)。
+3. **默认密码与主机密钥**：密码与官方一致为 `milkv`，但 SSH 主机密钥为固定演示密钥、不持久化；不是生产级安全配置。`sshd` 的加固与威胁边界见 [SECURITY.md](../SECURITY.md)。
 4. **USB 网络默认 NCM，RNDIS 可选**：官方 V1.1.2+ 默认 NCM；为兼容最初需求，仍可通过 `-Dduo-usb-net=rndis` 构建 RNDIS gadget。两种模式均使用 `192.168.42.1` + DHCP。
 5. **不是官方镜像的完整替代**：不包含蓝牙/WiFi/摄像头/TPU/以太网 PHY/8051 小核/C906L FreeRTOS 副核/ARM 核支持；只使用主 C906 RISC-V 核、UART0、USB-C gadget、DRAM、可选 SDHCI。Duo 64M 的 `fast_image`/C906L 区域与 Duo 256M 顶部 2 MiB `fast_image` 在内存上被完整保留但不启动/不通信。
 6. **`boot.scr` 不是官方默认自动启动方式**：官方 U-Boot `sdboot` 加载 `boot.sd`；`boot.scr` 仅用于手动介入或旧版 U-Boot。
