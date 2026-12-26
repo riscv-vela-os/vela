@@ -303,6 +303,12 @@ pub inline fn sfenceVma() void {
     asm volatile ("sfence.vma zero, zero");
 }
 
+// synchronize the instruction stream with prior stores (e.g. after loading a
+// user program into memory, before executing it).
+pub inline fn fenceI() void {
+    asm volatile ("fence.i" ::: .{ .memory = true });
+}
+
 // Page table ------------------------------------------------------------------
 
 /// Page Table Entry
@@ -345,13 +351,17 @@ pub const pte_so: u64 = 1 << 63;
 /// plus the T-Head attribute bits.  Non-leaf PTEs only have V set.
 pub const pte_attr_mask: u64 = 0x3FF | (0x1F << 59);
 
+/// Sv39 PPN is bits 53:10 (44 bits).  The T-Head attribute bits live above
+/// bit 58 and must be stripped before extracting a physical address.
+pub const pte_ppn_mask: u64 = (1 << 44) - 1;
+
 /// Physical Address to Page Table Entry
 pub inline fn pteFromPa(pa: u64) Pte {
-    return @as(u64, pa >> 12) << 10;
+    return (@as(u64, pa >> 12) & pte_ppn_mask) << 10;
 }
 /// Page Table Entry to Physical Address
 pub inline fn paFromPte(pte: Pte) u64 {
-    return @as(u64, pte >> 10) << 12;
+    return ((pte >> 10) & pte_ppn_mask) << 12;
 }
 /// Page Table Entry flags/attributes (needed when copying a leaf PTE).
 pub inline fn pteFlags(pte: Pte) u64 {

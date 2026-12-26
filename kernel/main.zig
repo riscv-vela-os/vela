@@ -26,6 +26,10 @@ pub fn main() callconv(.c) void {
         led.init();
         console.init();
         diag.init();
+        // Install the kernel trap vector before enabling paging so faults
+        // during VM/process/trap setup are reported instead of silently
+        // jumping through a null stvec.
+        trap.initHardwareThread();
         kmem.init();
         vm.kvm.init();
         vm.kvm.initHardwareThread();

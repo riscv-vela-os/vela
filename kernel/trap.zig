@@ -189,6 +189,11 @@ pub fn userTrapRet() callconv(.c) void {
     // tell trampoline.S the user page table switch to.
     const satp = riscv.makeSatp(proc.page_table.?);
 
+    // Make freshly written user instructions visible to instruction fetch
+    // before returning to user mode (required on real C906 hardware; QEMU
+    // hides missing fences).
+    riscv.fenceI();
+
     // jump to userRet in trampoline.S at the top of memory, which
     // switches to the user page table, restores user registers,
     // and switches to user mode with sret.
