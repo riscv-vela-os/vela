@@ -295,6 +295,10 @@ var ntb_in_size: u32 = ntb_in_max_default;
 var max_datagram_size: u16 = 1514;
 var ncm_packet_filter: u16 = 0;
 var ncm_notify_stage: NcmNotifyStage = .idle;
+// macOS's NCM driver waits for NETWORK_CONNECTION before selecting the data
+// interface alternate setting 1.  Keep retrying the notification pair while
+// the host is still in alt 0 so the two sides cannot deadlock.
+var ncm_notify_retry: u8 = 0;
 
 // Bulk OUT (host -> device)
 var bulk_out_buf: [max_bulk_out]u8 = undefined;
@@ -487,13 +491,16 @@ fn buildStringDescriptor(index: u8, out: []u8) ?usize {
     }
     if (index == 4) {
         // NCM Ethernet Networking functional descriptor: iMACAddress points
-        // at a string containing the 12 uppercase hex digits of the MAC.
+        // at a string containing the 12 uppercase hex digits of the *host*
+        // interface's MAC.  It must differ from the board's own MAC used by
+        // the Ethernet stack, otherwise the host and device share one MAC.
+        const host_mac = [6]u8{ 0x02, 0x52, 0x4e, 0x44, 0x53, 0x02 };
         const hex = "0123456789ABCDEF";
         const n = 12;
         if (2 + n * 2 > out.len) return null;
         out[0] = @intCast(2 + n * 2);
         out[1] = 0x03;
-        for (platform.net_mac, 0..) |b, i| {
+        for (host_mac, 0..) |b, i| {
             out[2 + i * 4] = hex[b >> 4];
             out[3 + i * 4] = 0;
             out[4 + i * 4] = hex[b & 0xf];
@@ -553,9 +560,11 @@ fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
         // Ethernet Networking functional descriptor: iMACAddress=4, no
         // statistics, wMaxSegmentSize=1514, no multicast/power filters.
         append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEE, 0x05, 0, 0, 0 });
-        // NCM functional descriptor: NCM 1.00, capabilities =
-        // ETH_FILTER | CRC_MODE (matches Linux f_ncm).
-        append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x11 });
+        // NCM functional descriptor: NCM 1.00, capabilities = ETH_FILTER.
+        // Do not advertise CRC_MODE because the NCM framing here is always
+        // non-CRC (NDP16 signature "NCM0"); advertising CRC_MODE may make a
+        // host try to enable CRC mode.
+        append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x01 });
         // Interrupt IN notification endpoint (16-byte max packet, 32 ms:
         // bInterval 9 at high speed = 2^8 * 125 us, 32 at full speed = 32 ms)
         const notify_interval: u8 = if (high_speed) 9 else 32;
@@ -877,12 +886,23 @@ fn handleSetup() void {
                             configureDataEndpoints();
                             startNcmNotify();
                         } else {
-                            stopNcmNotify();
                             disableDataEndpoints();
+                            ncm_notify_retry = 0;
                         }
-                    } else if (intf == 0 and alt != 0) {
-                        ep0Stall();
-                        return;
+                    } else if (intf == 0) {
+                        if (alt != 0) {
+                            ep0Stall();
+                            return;
+                        }
+                        // Selecting the control interface re-arms the
+                        // notification endpoint and restarts link-up
+                        // notifications (Linux f_ncm does the same).
+                        disableEndpoint(DIEPCTL(1));
+                        flushTxFifo(1);
+                        wr(DIEPINT(1), rd(DIEPINT(1)));
+                        parkNotifyEndpoint(ncm_notify_mps);
+                        resetNcmNotify();
+                        startNcmNotify();
                     }
                 }
                 ep0StatusIn();
@@ -1067,22 +1087,27 @@ fn armNcmNotifyNext() void {
     }
 }
 
+/// Start a SPEED_CHANGE -> NETWORK_CONNECTION notification pair if EP1 is
+/// idle.  Works in both data-interface alternate settings: macOS requires the
+/// connection notification before it will select alternate setting 1.
 fn startNcmNotify() void {
-    if (!usb_ncm or !configured or ncm_alt != 1) return;
+    if (!usb_ncm or !configured) return;
+    if (ncm_notify_stage != .idle and ncm_notify_stage != .done) return;
     ncm_notify_stage = .speed;
+    ncm_notify_retry = 0;
     armNcmNotifyNext();
 }
 
-fn stopNcmNotify() void {
+fn resetNcmNotify() void {
     ncm_notify_stage = .idle;
-    if (!usb_ncm or !configured) return;
-    disableEndpoint(DIEPCTL(1));
-    flushTxFifo(1);
-    wr(DIEPINT(1), rd(DIEPINT(1)));
-    parkNotifyEndpoint(ncm_notify_mps);
+    ncm_notify_retry = 0;
 }
 
 fn handleNcmNotifyComplete() void {
+    if (!usb_ncm or !configured) {
+        resetNcmNotify();
+        return;
+    }
     switch (ncm_notify_stage) {
         .speed => {
             ncm_notify_stage = .connect;
@@ -1090,6 +1115,8 @@ fn handleNcmNotifyComplete() void {
         },
         .connect => {
             ncm_notify_stage = .done;
+            // If the host still has not selected alt 1, repeat the pair.
+            ncm_notify_retry = if (ncm_alt == 1) 0 else 50;
         },
         else => {},
     }
@@ -1097,7 +1124,7 @@ fn handleNcmNotifyComplete() void {
 
 fn applyConfiguration(cfg: u32) void {
     pending_config = 0;
-    ncm_notify_stage = .idle;
+    resetNcmNotify();
     const notify_mps: u32 = if (usb_ncm) ncm_notify_mps else 8;
     if (cfg == 1) {
         configured = true;
@@ -1117,12 +1144,16 @@ fn applyConfiguration(cfg: u32) void {
             // CDC-NCM activates the bulk endpoints only when the host selects
             // alternate setting 1 of the data interface (SET_INTERFACE).
             disableDataEndpoints();
+            // Announce link-up immediately.  Linux/macOS may wait for this
+            // notification before selecting the data alternate setting.
+            startNcmNotify();
         } else {
             configureDataEndpoints();
         }
     } else {
         configured = false;
         ncm_alt = 0;
+        resetNcmNotify();
         disableEndpoint(DIEPCTL(1));
         flushTxFifo(1);
         wr(DIEPINT(1), rd(DIEPINT(1)));
@@ -1378,6 +1409,7 @@ fn handleBusReset() void {
     max_datagram_size = 1514;
     ncm_packet_filter = 0;
     ncm_notify_stage = .idle;
+    ncm_notify_retry = 0;
     disableEndpoint(DIEPCTL(1));
     disableEndpoint(DIEPCTL(2));
     disableEndpoint(DOEPCTL(2));
@@ -1601,8 +1633,15 @@ pub fn poll(cb: *const fn (frame: []const u8) void) void {
         const ints = rd(DOEPINT(2));
         wr(DOEPINT(2), ints);
     }
-    // NCM interrupt IN notification endpoint completion.
+    // NCM interrupt IN notification endpoint completion / link-up retry.
     if (usb_ncm and configured) {
+        if (ncm_notify_stage == .done and ncm_alt == 0) {
+            if (ncm_notify_retry > 0) {
+                ncm_notify_retry -= 1;
+            } else {
+                startNcmNotify();
+            }
+        }
         const notify_ints = rd(DIEPINT(1));
         if (notify_ints != 0) {
             wr(DIEPINT(1), notify_ints);
