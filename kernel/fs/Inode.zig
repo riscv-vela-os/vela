@@ -320,7 +320,8 @@ fn bmap(self: *Self, blockno: u32) ?u32 {
     _blockno -= fs.n_direct;
 
     if (_blockno < fs.n_indirect) {
-        // Load indirect block, allocating if necessary.
+        // Single-indirect: addrs[n_direct] points to a block of 256 data
+        // block addresses.
         addr = self.dinode.addrs[fs.n_direct];
         if (addr == 0) {
             addr = fs.block.alloc(self.dev) orelse return null;
@@ -342,8 +343,63 @@ fn bmap(self: *Self, blockno: u32) ?u32 {
         return addr;
     }
 
+    _blockno -= fs.n_indirect;
+
+    if (_blockno < fs.n_indirect * fs.n_indirect) {
+        // Double-indirect: addrs[n_direct + 1] points to a root block whose
+        // entries point to 256 leaf blocks, each holding 256 data addresses.
+        const outer = _blockno / fs.n_indirect;
+        const inner = _blockno % fs.n_indirect;
+        const root_index = fs.n_direct + 1;
+
+        var root_addr = self.dinode.addrs[root_index];
+        if (root_addr == 0) {
+            root_addr = fs.block.alloc(self.dev) orelse return null;
+            self.dinode.addrs[root_index] = root_addr;
+        }
+
+        // Lock order is always root buffer -> leaf buffer, matching truncate.
+        const root_buffer = fs.Buffer.readFrom(self.dev, root_addr);
+        defer root_buffer.release();
+        const root_data: [*]u32 = @ptrCast(&root_buffer.data);
+
+        var leaf_addr = root_data[outer];
+        if (leaf_addr == 0) {
+            leaf_addr = fs.block.alloc(self.dev) orelse return null;
+            root_data[outer] = leaf_addr;
+            fs.journal.write(root_buffer);
+        }
+
+        const leaf_buffer = fs.Buffer.readFrom(self.dev, leaf_addr);
+        defer leaf_buffer.release();
+        const leaf_data: [*]u32 = @ptrCast(&leaf_buffer.data);
+
+        addr = leaf_data[inner];
+        if (addr == 0) {
+            addr = fs.block.alloc(self.dev) orelse return null;
+            leaf_data[inner] = addr;
+            fs.journal.write(leaf_buffer);
+        }
+        return addr;
+    }
+
     // out of range
     unreachable;
+}
+
+/// Free every data block listed in a single-indirect block, then free the
+/// indirect block itself.
+fn freeIndirectBlock(self: *Self, blockno: u32) void {
+    {
+        const buffer = fs.Buffer.readFrom(self.dev, blockno);
+        defer buffer.release();
+
+        const buffer_data: [*]u32 = @ptrCast(&buffer.data);
+        for (0..fs.n_indirect) |i| {
+            if (buffer_data[i] != 0) fs.block.free(self.dev, buffer_data[i]);
+        }
+    }
+    fs.block.free(self.dev, blockno);
 }
 
 // Truncate inode (discard contents).
@@ -357,23 +413,25 @@ pub fn truncate(self: *Self) void {
     }
 
     if (self.dinode.addrs[fs.n_direct] != 0) {
-        {
-            const buffer = fs.Buffer.readFrom(
-                self.dev,
-                self.dinode.addrs[fs.n_direct],
-            );
-            defer buffer.release();
+        freeIndirectBlock(self, self.dinode.addrs[fs.n_direct]);
+        self.dinode.addrs[fs.n_direct] = 0;
+    }
 
-            const buffer_data: [*]u32 = @ptrCast(&buffer.data);
+    const double_index = fs.n_direct + 1;
+    if (self.dinode.addrs[double_index] != 0) {
+        const root_block = self.dinode.addrs[double_index];
+        {
+            const root_buffer = fs.Buffer.readFrom(self.dev, root_block);
+            defer root_buffer.release();
+
+            const root_data: [*]u32 = @ptrCast(&root_buffer.data);
             for (0..fs.n_indirect) |i| {
-                if (buffer_data[i] != 0) fs.block.free(
-                    self.dev,
-                    buffer_data[i],
-                );
+                const leaf_block = root_data[i];
+                if (leaf_block != 0) freeIndirectBlock(self, leaf_block);
             }
         }
-        fs.block.free(self.dev, self.dinode.addrs[fs.n_direct]);
-        self.dinode.addrs[fs.n_direct] = 0;
+        fs.block.free(self.dev, root_block);
+        self.dinode.addrs[double_index] = 0;
     }
 
     self.dinode.size = 0;

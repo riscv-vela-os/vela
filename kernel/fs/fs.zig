@@ -2,6 +2,7 @@ const std = @import("std");
 const SleepLock = @import("../lock/SleepLock.zig");
 const param = @import("../param.zig");
 const assert = @import("../diag.zig").assert;
+pub const layout = @import("layout.zig");
 pub const Buffer = @import("Buffer.zig");
 pub const DiskInode = @import("dinode.zig").DiskInode;
 pub const File = @import("File.zig");
@@ -14,21 +15,21 @@ pub const Pipe = @import("Pipe.zig");
 pub const Stat = @import("stat.zig").Stat;
 pub const SuperBlock = @import("SuperBlock.zig").SuperBlock;
 
-pub const root_ino = 1; // root i-number
-pub const block_size = 1024;
+pub const root_ino = layout.root_ino; // root i-number
+pub const block_size = layout.block_size;
 
-pub const magic = 0x10203040;
+pub const magic = layout.magic;
 
-pub const n_direct = 12;
-pub const n_indirect = block_size / @sizeOf(u32);
-pub const max_file = n_direct + n_indirect;
+pub const n_direct = layout.n_direct;
+pub const n_indirect = layout.n_indirect;
+pub const max_file = layout.max_file; // direct + single + double indirect
 
-pub const inodes_per_block = (block_size / @sizeOf(DiskInode));
+pub const inodes_per_block = layout.inodes_per_block;
 
-pub const bitmap_bits_per_block = block_size * 8;
+pub const bitmap_bits_per_block = layout.bitmap_bits_per_block;
 
 // Directory is a file containing a sequence of dirent structures.
-pub const dir_size = 14;
+pub const dir_size = layout.dir_size;
 
 pub const DirEntry = extern struct {
     inum: u16,
@@ -127,7 +128,8 @@ pub const FsInfo = extern struct {
     block_size: u64,
     total_inodes: u32,
     free_inodes: u32,
-    pad: u32,
+    /// Bit 0: root is a persistent SD filesystem (0 = embedded RAM disk).
+    flags: u32,
 };
 
 /// Count free data blocks (from the on-disk bitmap) and free inodes (zeroed
@@ -174,6 +176,6 @@ pub fn info() FsInfo {
         .block_size = block_size,
         .total_inodes = sb.n_inodes,
         .free_inodes = free_inodes,
-        .pad = 0,
+        .flags = 0,
     };
 }

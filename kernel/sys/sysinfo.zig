@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const disk = @import("../driver/disk.zig");
 const fs = @import("../fs/fs.zig");
 const kmem = @import("../memory/kmem.zig");
 const param = @import("../param.zig");
@@ -74,6 +75,7 @@ pub fn procinfo() !u64 {
 pub fn fsinfo() !u64 {
     const addr = syscall.argument.as(u64, 0);
     var info = fs.info();
+    if (disk.isPersistent()) info.flags |= 1;
     try copyToUser(addr, std.mem.asBytes(&info));
     return 0;
 }

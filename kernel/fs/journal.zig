@@ -42,6 +42,7 @@ var journal = struct {
     outstanding: u32, // how many FS syscalls are executing.
     committing: bool, // in commit(), please wait
     dev: u32,
+    fs_blocks: u32,
     header: Header,
 }{
     .lock = undefined,
@@ -50,6 +51,7 @@ var journal = struct {
     .outstanding = 0,
     .committing = false,
     .dev = undefined,
+    .fs_blocks = 0,
     .header = Header{
         .n = 0,
         .block = @splat(0),
@@ -63,6 +65,7 @@ pub fn init(dev: u32, super_block: *fs.SuperBlock) void {
     journal.start = super_block.log_start;
     journal.size = super_block.n_log;
     journal.dev = dev;
+    journal.fs_blocks = super_block.size;
     tryRecover();
 }
 
@@ -117,24 +120,45 @@ fn syncJournalToDisk() void {
 
 fn tryRecover() void {
     syncJournalFromDisk();
-    defer syncJournalToDisk(); // clear the log
 
+    // Never trust an unchecked on-disk log header: replay copies log blocks
+    // over home blocks before normal filesystem operation starts.
+    if (journal.size < 2 or journal.size > param.log_size or journal.size > 255) {
+        @panic("corrupt journal header: bad log size");
+    }
+    const usable = journal.size - 1;
+    if (journal.header.n > usable) @panic("corrupt journal header: too many blocks");
+    var i: u32 = 0;
+    while (i < journal.header.n) : (i += 1) {
+        const blockno = journal.header.block[i];
+        if (blockno == 0 or blockno >= journal.fs_blocks) {
+            @panic("corrupt journal header: block out of range");
+        }
+    }
+
+    // A clean filesystem (n == 0) needs no disk write at mount; in particular
+    // this keeps a read-only first boot from touching the SD card until the
+    // first actual filesystem modification.
+    if (journal.header.n == 0) return;
     installTransaction(true); // if committed, copy from log to disk
     journal.header.n = 0;
+    syncJournalToDisk(); // clear the log header
 }
 
 pub const batch = struct {
-    /// called at the start of each FS syscall
+    /// Called at the start of each FS syscall.
+    ///
+    /// Transactions are serialized.  A persistent SD filesystem can be large
+    /// enough that a single truncate/unlink touches almost every bitmap block;
+    /// one op must be allowed to use the whole log (param.log_size - 1 data
+    /// blocks) without concurrent ops competing for the remaining slots.
     pub fn begin() void {
         journal.lock.acquire();
         while (true) {
-            if (journal.committing) {
-                Process.sleep(@intFromPtr(&journal), &journal.lock);
-            } else if (journal.header.n + (journal.outstanding + 1) * param.max_opblocks > param.log_size) {
-                // this op might exhaust log space; wait for commit.
+            if (journal.committing or journal.outstanding > 0) {
                 Process.sleep(@intFromPtr(&journal), &journal.lock);
             } else {
-                journal.outstanding += 1;
+                journal.outstanding = 1;
                 journal.lock.release();
                 break;
             }

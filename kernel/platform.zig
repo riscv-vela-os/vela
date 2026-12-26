@@ -82,16 +82,18 @@ pub const image_header_size: u64 = 0x40;
 /// Top of physical memory managed by the page allocator.
 ///
 /// * QEMU is started with 128 MiB (0x80000000..0x88000000).
-/// * Duo 256M: we only manage the lower 128 MiB of its 256 MiB, leaving the
-///   upper half alone so U-Boot/FDT/OpenSBI/RTOS reserved regions cannot be
-///   overwritten.
+/// * Duo 256M (SG2002): the official device tree memory node is
+///   `0x80000000..0x8fe00000` (254 MiB); the top 2 MiB
+///   `0x8fe00000..0x90000000` is the RTOS `fast_image` region and must not
+///   be touched.  The 64 MiB that used to be left unused is now available
+///   to the page allocator (U-Boot is no longer needed after boot and the
+///   kernel ignores the FDT; OpenSBI lives below our 0x80200000 link base).
 /// * Duo 64M (CV1800B): the official device tree exposes `0x80000000` with
 ///   size `0x3f40000` (63.25 MiB); the top `0xc0000` at `0x83f40000` is the
-///   C906L FreeRTOS `fast_image` region and MUST NOT be touched.  OpenSBI
-///   owns the low 512 KiB below our `0x80200000` link address.
+///   C906L FreeRTOS `fast_image` region and MUST NOT be touched.
 pub const phy_stop: u64 = switch (platform) {
     .duo64 => 0x83f40000,
-    .duo256 => 0x88000000,
+    .duo256 => 0x8fe00000,
     else => 0x88000000,
 };
 
@@ -149,6 +151,8 @@ pub const virtio_net_irq: u32 = 2;
 
 pub const dwc2_base: u64 = 0x04340000;
 pub const dwc2_irq: u32 = 30;
+/// SDHCI host controller for the microSD slot (cv-sd@4310000).
+pub const sdhci_base: u64 = 0x04310000;
 /// syscon block holding the USB2 PHY control register.
 pub const usbphy_syscon: u64 = 0x03000000;
 pub const usbphy_offset: u64 = 0x48;

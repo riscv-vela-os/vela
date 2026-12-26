@@ -23,7 +23,8 @@
 //!   74000000 -- CLINT (timebase 25 MHz)
 //!   80000000 -- DRAM (OpenSBI at 0x80000000, kernel linked at 0x80200000)
 //!               Duo 64M: usable memory ends at 0x83f40000 (top 0xc0000 is
-//!               C906L FreeRTOS); Duo 256M: we manage the lower 128 MiB.
+//!               C906L FreeRTOS); Duo 256M: usable memory ends at 0x8fe00000
+//!               (top 2 MiB is RTOS fast_image).
 
 const riscv = @import("riscv.zig");
 const platform = @import("platform.zig");
@@ -67,8 +68,9 @@ pub inline fn plicSClaim(hart: u64) u64 {
     return plic +% 0x201004 +% (hart *% 0x2000);
 }
 
-// CV1800B/SG2002 USB OTG (DWC2) and USB PHY syscon.
+// CV1800B/SG2002 USB OTG (DWC2), SDHCI host and USB PHY syscon.
 pub const dwc2 = platform.dwc2_base;
+pub const sdhci = platform.sdhci_base;
 pub const usbphy_syscon = platform.usbphy_syscon;
 pub const usbphy_offset = platform.usbphy_offset;
 

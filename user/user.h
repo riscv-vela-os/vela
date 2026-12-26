@@ -59,7 +59,7 @@ struct fsinfo {
   unsigned long block_size;
   unsigned int total_inodes;
   unsigned int free_inodes;
-  unsigned int pad;
+  unsigned int flags; /* bit 0: persistent SD root, 0: RAM disk */
 };
 #define PS_UNUSED 0
 #define PS_USED 1

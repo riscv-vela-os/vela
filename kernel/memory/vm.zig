@@ -260,6 +260,15 @@ pub const kvm = struct {
                 0x10000,
                 rw_permission,
             );
+            // SDHCI controller (cv-sd@4310000) for the optional persistent
+            // microSD filesystem.  One 4 KiB page covers 0x000..0x24C.
+            kvm.mapIo(
+                kpgtbl,
+                memlayout.sdhci,
+                memlayout.sdhci,
+                riscv.pg_size,
+                rw_permission,
+            );
             // Top syscon covers USB PHY (0x48), clock gates (0x3002000) and
             // reset controller (0x3003000).
             kvm.mapIo(

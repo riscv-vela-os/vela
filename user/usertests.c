@@ -551,7 +551,18 @@ void writetest(char *s) {
 }
 
 void writebig(char *s) {
+  // 600 blocks exceeds direct (12) + single-indirect (256) blocks and spans
+  // more than one double-indirect leaf (600-268=332 > 256), exercising the
+  // full double-indirect path as well as unlink/truncate cleanup.  (MAXFILE is
+  // ~64 MiB now, far larger than the 4 MiB test filesystem's ~3900 blocks.)
+  enum { WRITEBIG_BLOCKS = 600 };
   int i, fd, n;
+  struct fsinfo before, after;
+
+  if (fsinfo(&before) < 0) {
+    printf("%s: fsinfo before failed\n", s);
+    exit(1);
+  }
 
   fd = open("big", O_CREATE | O_RDWR);
   if (fd < 0) {
@@ -559,7 +570,7 @@ void writebig(char *s) {
     exit(1);
   }
 
-  for (i = 0; i < MAXFILE; i++) {
+  for (i = 0; i < WRITEBIG_BLOCKS; i++) {
     ((int *)buf)[0] = i;
     if (write(fd, buf, BSIZE) != BSIZE) {
       printf("%s: error: write big file failed i=%d\n", s, i);
@@ -579,8 +590,8 @@ void writebig(char *s) {
   for (;;) {
     i = read(fd, buf, BSIZE);
     if (i == 0) {
-      if (n != MAXFILE) {
-        printf("%s: read only %d blocks from big", s, n);
+      if (n != WRITEBIG_BLOCKS) {
+        printf("%s: read only %d blocks from big\n", s, n);
         exit(1);
       }
       break;
@@ -597,6 +608,18 @@ void writebig(char *s) {
   close(fd);
   if (unlink("big") < 0) {
     printf("%s: unlink big failed\n", s);
+    exit(1);
+  }
+  if (fsinfo(&after) < 0) {
+    printf("%s: fsinfo after failed\n", s);
+    exit(1);
+  }
+  // The file's data blocks and both indirect metadata blocks must all be
+  // returned to the free bitmap (no leaked blocks after double-indirect
+  // truncate).
+  if (after.free_blocks != before.free_blocks) {
+    printf("%s: block leak: free %lu -> %lu\n", s, before.free_blocks,
+           after.free_blocks);
     exit(1);
   }
 }

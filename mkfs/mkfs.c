@@ -24,9 +24,18 @@
 
 // Disk layout:
 // [ boot block | sb block | log | inode blocks | free bit map | data blocks ]
+//
+// The default image geometry is the 4 MiB embedded RAM disk (FSSIZE blocks).
+// For optional persistent SD-card filesystems, VELA_MKFS_SIZE and
+// VELA_MKFS_INODES can override the block count and inode count without
+// changing the normal build path.  The upper bound (768 MiB) matches the
+// official p2 partition and keeps every bitmap block of one file within a
+// single journal transaction (see param.log_size / sdprobe.zig).
 
-int nbitmap = FSSIZE / BPB + 1;
-int ninodeblocks = NINODES / IPB + 1;
+int fssize = FSSIZE;
+int ninodes = NINODES;
+int nbitmap;
+int ninodeblocks;
 int nlog = LOGSIZE;
 int nmeta;   // Number of meta blocks (boot, sb, nlog, inode, bitmap)
 int nblocks; // Number of data blocks
@@ -79,7 +88,25 @@ int main(int argc, char *argv[]) {
     exit(1);
   }
 
-  assert((BSIZE % sizeof(struct dinode)) == 0);
+  {
+    char *env = getenv("VELA_MKFS_SIZE");
+    if (env != 0 && *env != 0)
+      fssize = atoi(env);
+    env = getenv("VELA_MKFS_INODES");
+    if (env != 0 && *env != 0)
+      ninodes = atoi(env);
+    if (fssize < 100 || fssize > 786432)
+      die("invalid VELA_MKFS_SIZE (must be 100..786432 blocks)");
+    if (ninodes < 20 || ninodes > 60000)
+      die("invalid VELA_MKFS_INODES");
+    nbitmap = fssize / BPB + 1;
+    ninodeblocks = ninodes / IPB + 1;
+  }
+
+  // sizeof(struct dinode) == 68 on 64-bit hosts as well as on riscv64;
+  // IPB == 15 with 4 bytes of tail padding per inode block.
+  assert(sizeof(struct dinode) == 68);
+  assert(IPB == 15);
   assert((BSIZE % sizeof(struct dirent)) == 0);
 
   fsfd = open(argv[1], O_RDWR | O_CREAT | O_TRUNC, 0666);
@@ -88,12 +115,12 @@ int main(int argc, char *argv[]) {
 
   // 1 fs block = 1 disk sector
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
-  nblocks = FSSIZE - nmeta;
+  nblocks = fssize - nmeta;
 
   sb.magic = FSMAGIC;
-  sb.size = xint(FSSIZE);
+  sb.size = xint(fssize);
   sb.nblocks = xint(nblocks);
-  sb.ninodes = xint(NINODES);
+  sb.ninodes = xint(ninodes);
   sb.nlog = xint(nlog);
   sb.logstart = xint(2);
   sb.inodestart = xint(2 + nlog);
@@ -101,11 +128,11 @@ int main(int argc, char *argv[]) {
 
   printf("nmeta %d (boot, super, log blocks %u inode blocks %u, bitmap blocks "
          "%u) blocks %d total %d\n",
-         nmeta, nlog, ninodeblocks, nbitmap, nblocks, FSSIZE);
+         nmeta, nlog, ninodeblocks, nbitmap, nblocks, fssize);
 
   freeblock = nmeta; // the first free block that we can allocate
 
-  for (i = 0; i < FSSIZE; i++)
+  for (i = 0; i < fssize; i++)
     wsect(i, zeroes);
 
   memset(buf, 0, sizeof(buf));
@@ -222,16 +249,20 @@ uint ialloc(ushort type) {
 
 void balloc(int used) {
   uchar buf[BSIZE];
-  int i;
+  int base, i, n;
 
   printf("balloc: first %d blocks have been allocated\n", used);
-  assert(used < BPB);
-  bzero(buf, BSIZE);
-  for (i = 0; i < used; i++) {
-    buf[i / 8] = buf[i / 8] | (0x1 << (i % 8));
+  for (base = 0; base < used; base += BPB) {
+    n = used - base;
+    if (n > BPB)
+      n = BPB;
+    bzero(buf, BSIZE);
+    for (i = 0; i < n; i++) {
+      buf[i / 8] = buf[i / 8] | (0x1 << (i % 8));
+    }
+    wsect(sb.bmapstart + base / BPB, buf);
   }
   printf("balloc: write bitmap block at sector %d\n", sb.bmapstart);
-  wsect(sb.bmapstart, buf);
 }
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -242,6 +273,7 @@ void iappend(uint inum, void *xp, int n) {
   struct dinode din;
   char buf[BSIZE];
   uint indirect[NINDIRECT];
+  uint indirect2[NINDIRECT];
   uint x;
 
   rinode(inum, &din);
@@ -255,7 +287,7 @@ void iappend(uint inum, void *xp, int n) {
         din.addrs[fbn] = xint(freeblock++);
       }
       x = xint(din.addrs[fbn]);
-    } else {
+    } else if (fbn < NDIRECT + NINDIRECT) {
       if (xint(din.addrs[NDIRECT]) == 0) {
         din.addrs[NDIRECT] = xint(freeblock++);
       }
@@ -265,6 +297,28 @@ void iappend(uint inum, void *xp, int n) {
         wsect(xint(din.addrs[NDIRECT]), (char *)indirect);
       }
       x = xint(indirect[fbn - NDIRECT]);
+    } else {
+      uint idx = fbn - NDIRECT - NINDIRECT;
+      uint outer = idx / NINDIRECT;
+      uint inner = idx % NINDIRECT;
+      uint root, leaf;
+
+      if (xint(din.addrs[NDIRECT + 1]) == 0) {
+        din.addrs[NDIRECT + 1] = xint(freeblock++);
+      }
+      root = xint(din.addrs[NDIRECT + 1]);
+      rsect(root, (char *)indirect2);
+      if (indirect2[outer] == 0) {
+        indirect2[outer] = xint(freeblock++);
+        wsect(root, (char *)indirect2);
+      }
+      leaf = xint(indirect2[outer]);
+      rsect(leaf, (char *)indirect);
+      if (indirect[inner] == 0) {
+        indirect[inner] = xint(freeblock++);
+        wsect(leaf, (char *)indirect);
+      }
+      x = xint(indirect[inner]);
     }
     n1 = min(n, (fbn + 1) * BSIZE - off);
     rsect(x, buf);

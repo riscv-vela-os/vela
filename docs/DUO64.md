@@ -16,16 +16,16 @@
 | SoC | CVITEK CV1800B | Sophgo SG2002 |
 | RISC-V 核 | T-Head C906 @1GHz（RV64IMAFDC，Sv39）；另一颗 C906L @700MHz 运行 vendor RTOS，Linux/本系统只使用主核（hart 0） | C906 @1GHz + Cortex-A53；本系统只使用 C906 |
 | DRAM | 64 MiB SIP @ `0x80000000` | 256 MiB SIP @ `0x80000000` |
-| 官方 DTB memory | `0x80000000..0x83f40000`（`0x3f40000` = 63.25 MiB）；顶部 `0x83f40000..0x84000000` 的 `0xc0000` 为 C906L FreeRTOS `fast_image` 保留区 | 256 MiB；本系统只管理低 128 MiB |
-| 本内核 `phy_stop` | **`0x83f40000`**（不触碰 FreeRTOS 保留区与顶部） | `0x88000000`（低 128 MiB） |
-| 本内核内存布局 | 低区 `0x80000000` 起为 OpenSBI/FSBL 保留（SDK memmap 预留 512 KiB；官方 DTB `memreserve` V1 为 512 KiB、V2 为 256 KiB）；内核 link `0x80200000`，`end≈0x80a89000`；页分配器初始 13,495 页（约 52.7 MiB） | 内核 `0x80200000` 起，低 128 MiB 可管理 |
+| 官方 DTB memory | `0x80000000..0x83f40000`（`0x3f40000` = 63.25 MiB）；顶部 `0x83f40000..0x84000000` 的 `0xc0000` 为 C906L FreeRTOS `fast_image` 保留区 | `0x80000000..0x8fe00000`（254 MiB）；顶部 `0x8fe00000..0x90000000`（2 MiB）为 RTOS `fast_image` 保留区 |
+| 本内核 `phy_stop` | **`0x83f40000`**（不触碰 FreeRTOS 保留区与顶部） | **`0x8fe00000`**（官方 DTB 的 254 MiB 边界，保留顶部 2 MiB） |
+| 本内核内存布局 | 低区 `0x80000000` 起为 OpenSBI/FSBL 保留（SDK memmap 预留 512 KiB；官方 DTB `memreserve` V1 为 512 KiB、V2 为 256 KiB）；内核 link `0x80200000`，`end=0x80aae898`；页分配器初始 13,457 页（约 52.57 MiB） | 内核 `0x80200000` 起，`end=0x80aae888`，初始 62,289 页（约 243.32 MiB）；`0x8fe00000..0x90000000` 不触碰 |
 | UART0 | `0x04140000`，IRQ 44，DW-APB UART（32 位寄存器、步长 4，`reg-shift=2`） | 同左 |
 | CLINT / timebase | `0x74000000`，25 MHz（S-mode 通过 SBI TIME） | 同左 |
 | PLIC | `0x70000000`（T-Head 变体，本内核轮询，不使用） | 同左 |
 | DWC2 USB OTG | `0x04340000`，IRQ 30，DWC_otg 4.20a 设备模式 | 同左 |
 | USB2 PHY / 时钟 / 复位 | top syscon `0x03000000+0x48`；`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18 **清 0**（FPLL 1500MHz/12=125MHz、/125=12MHz；置 1 为 25MHz 旁路）；`RST_USB=11`、`RST_COMBO_PHY0=58` 为 active-low（写 0 断言、写 1 释放） | 同左（CV1800B 与 SG2002 共用 `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c` / `reset-simple.c`） |
 | 启动切换 | 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 切换；始终由 RISC-V C906 启动 | pin 35 Boot-Switch 短接 GND 可切到 Cortex-A53 |
-| 根文件系统 | 无 SDHCI 驱动；`fs.img`（4 MiB）内嵌内核，可写但掉电丢失 | 同左 |
+| 根文件系统 | 默认内嵌 `fs.img`（4 MiB RAM 盘，掉电丢失）；可选 SDHCI PIO 探测 p2 上的 768 MiB Vela 持久 FS（需显式生成镜像，失败/官方 ext4 回退 RAM 盘，实机待验证） | 同左；Duo 256M 的 SDHCI pinmux 使用 CV181x 偏移 |
 
 引脚/串口：pin 16 = UART0 TX（接 USB-TTL 白线/RX）、pin 17 = UART0 RX（绿线/TX）、pin 18 = GND（黑线），3.3V TTL，115200 8N1，无流控；USB-C 不提供串口。CV1800B 与 SG2002 的 UART 都是 32 位步长 4 的 DW-APB UART；本内核在 Duo 上**不重写波特率分频**（FSBL/U-Boot 已配置 115200，错误的输入时钟假设会导致控制台失联）。
 
@@ -37,7 +37,7 @@
 
 - microSD 卡容量 **> 1 GB**；
 - p1：FAT32 启动分区 128 MiB（bootable），含 `fip.bin`（FSBL + OpenSBI + U-Boot）与 `boot.sd`（FIT：内核 + DTB）；
-- p2：ext4 rootfs（768 MiB，本系统不使用）。
+- p2：官方 ext4 rootfs（768 MiB，本系统默认不使用且不改写）。若用 `tools/make_persistent_sd.py --base <官方镜像> --out <新镜像>` 主动把 p2 替换为合法 Vela FS，内核会通过 SDHCI 将其作为持久根盘；官方 ext4/损坏/旧布局会校验失败并回退 RAM 盘。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
 
 启动链：BootROM → `fip.bin` 中 FSBL → OpenSBI（位于 `0x80000000`，保留低 512 KiB）→ U-Boot → 从 p1 FAT 加载 `boot.sd` → `bootm` 解析 FIT，把内核加载到 `0x80200000`（V1/V2 stock U-Boot 的启动脚本命令名以固件为准）。
 
@@ -61,14 +61,14 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 
 ### 2.2 构建产物（`zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`）
 
-- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 194 KiB）**：FIT 镜像，包含：
+- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 201 KiB）**：FIT 镜像，包含：
   - `kernel-1`：**LZMA** 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；官方 V1.1.4 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`，V2 也有 LZMA，因此必须用 LZMA（与官方 `boot.sd` 的 `LZMA_Alone` 头 `5d 00 00 00 04 ff..` 一致，不能改成 gzip）；
   - `fdt-1`：`tools/duo64-v1.dtb`（flat_dt、sha256）；
   - `fdt-2`：`tools/duo64-v2.dtb`（flat_dt、sha256）；
   - `configurations/default = "config-cv1800b_milkv_duo_sd"`，另有 `config-cv1800b_milkv_duo_musl_riscv64_sd`。
   - 已用 U-Boot `dumpimage -l` 验证两个配置均能被解析；解压 `kernel-1` 的 LZMA 数据与本地 `Image`、解包 `fdt-1/2` 与 `tools/duo64-v1.dtb`/`duo64-v2.dtb` 逐字节一致。
 - **`zig-out/duo64/boot-ncm.sd` / `boot-rndis.sd`**：按 `-Dduo-usb-net` 命名的同一 FIT 副本，便于同时保留两种 USB 网络模式。
-- **`zig-out/duo64/Image`**：RISC-V Linux 风格平铺镜像：64 字节头位于 `0x80200000`，`code0 = 0x0400006f (jal x0,+64)`，`text_offset=0x200000`，`image_size` 覆盖所有段与补零 BSS，magic `"RISCV\0\0\0"` + `"RSC\x05"`，入口 `0x80200040`；约 8.9 MB（含 4 MiB 根文件系统）。
+- **`zig-out/duo64/Image`**：RISC-V Linux 风格平铺镜像：64 字节头位于 `0x80200000`，`code0 = 0x0400006f (jal x0,+64)`，`text_offset=0x200000`，`image_size=9103512`（约 8.68 MiB），覆盖所有段与补零 BSS，magic `"RISCV\0\0\0"` + `"RSC\x05"`，入口 `0x80200040`（含 4 MiB 根文件系统；FIT 内 LZMA 内核约 160.53 KiB）。
 - **`zig-out/duo64/boot.scr`**：legacy U-Boot 脚本（`booti`）；**Duo 64M stock V1.1.4 U-Boot 禁用了 `CONFIG_CMD_BOOTI`、`CONFIG_LEGACY_IMAGE_FORMAT` 与 `CONFIG_CMD_SOURCE`**，因此该文件与 `Image` 不能用于 V1 stock U-Boot 的备用启动，仅适用于其他/自定义 U-Boot 或调试。
 - **`zig-out/duo64/kernel.elf`**：同一内核 ELF（入口 `0x80200040`），用于 `bootelf` / GDB 调试。
 - 链接基址仍为 `0x80200000`（`_entry=0x80200040`）。不能改成非页对齐基址：Zig 0.17-dev 的 LLD 在非页对齐 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（ramdisk 被静默丢弃，内核缩到 ~1.4 MB 且根文件系统失效）。
@@ -78,7 +78,7 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。发布版可直接使用 GitHub Release 提供的整卡镜像 `vela-duo64-v1.0.0.img.zip`，或下载 `vela-duo64-v1.0.0-boot.sd` 替换卡上 p1 的 `boot.sd`；步骤和校验见 [FLASHING.md](FLASHING.md)。
 2. 挂载 SD 卡 p1 FAT 分区，备份原有 `fip.bin` 与 `boot.sd`。
 3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 上的 `boot.sd`（**保留 `fip.bin` 与 p2 rootfs 不变**）。若使用 RNDIS 构建，将 `boot-rndis.sd` 重命名为 `boot.sd` 覆盖。
-4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。p2 rootfs 不会被挂载。
+4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。官方 ext4 p2 不会被挂载：SDHCI 探测记录 `using RAM disk`（或启动日志里出现 `no compatible Vela filesystem`）；若事先写入合法持久 Vela FS 则会看到 `SDHCI: persistent Vela root on p2` 且 `df` 显示 `sd0`。
 5. 主机连接 USB-C 后按第 4 节获取 `192.168.42.x` 地址并 `ssh root@192.168.42.1`（密码 `milkv`）。
 
 若自动启动异常，可在 U-Boot 串口命令行手动加载同一 FIT（`uImage_addr = 0x81400000` 来自官方 `cvi_board_memmap.h`；不要加载到内核目标地址 `0x80200000`）：
@@ -104,11 +104,11 @@ CV1800B 的官方 DTB 与 SDK `memmap.py` 表明：
 `kernel/platform.zig` 因此为 `duo64` 设置 `phy_stop = 0x83f40000`。启动日志会显示：
 
 ```text
-[INFO ] kmem    | Claiming memory from 0x80a88... to 0x83f40000
-[INFO ] kmem    | 13495 pages claimed
+[INFO ] kmem    | Claiming memory from 0x80aaf000 to 0x83f40000
+[INFO ] kmem    | 13457 pages claimed
 ```
 
-不要为了"多用 768 KiB"把 `phy_stop` 改成 `0x84000000`，否则页分配器可能覆盖协处理器 RTOS 区域并破坏系统稳定性。内核自身（`end≈0x80a89000`）到 `phy_stop` 之间约有 52.7 MiB 空闲物理内存，足够 xv6 的进程、页表、socket 缓冲与 4 MiB ramfs（以 `free` 输出为准，进程运行后会减少）。
+不要为了"多用 768 KiB"把 `phy_stop` 改成 `0x84000000`，否则页分配器可能覆盖协处理器 RTOS 区域并破坏系统稳定性。内核自身（`end=0x80aae898`，页对齐后从 `0x80aaf000` 起分配）到 `phy_stop` 之间约有 52.57 MiB 空闲物理内存，足够 xv6 的进程、页表、socket 缓冲与 4 MiB ramfs（以 `free` 输出为准，进程运行后会减少）。
 
 ## 4. 串口控制台
 
@@ -159,25 +159,27 @@ ssh root@192.168.42.1      # root / milkv
 2. **UART0 控制台**：pin16/17/18 115200 8N1；本次未接串口验证。
 3. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建产物已编译和单测，未做主机实机枚举与数据链路测试。
 4. **Linux/Windows 主机**：本次只验证 macOS 原生 NCM；Linux `cdc_ncm`/Windows 10+ 内置 NCM 未在本次实机覆盖。
-5. **内存边界观测**：`kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。
+5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志与 SDHCI 代码略增，初始为 `13457 pages claimed`（约 52.57 MiB），尚未实机复测。
 6. **USB 热插拔/重枚举**：插入后枚举正常；反复拔插下的 `USBRST` 状态复位仍需更多回归。
 7. **RNDIS/其他接口**：若发现异常，按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志，并在 Issue 中附主机系统、USB 描述符与抓包信息。
+8. **SDHCI 持久化 p2（`main` 新增，未实机验证）**：先用官方 ext4 p2 卡确认能安全回退 RAM 盘（串口 `SD partition 2 has no compatible Vela filesystem ...; using RAM disk`）；再用 [PERSISTENT_SD.md](PERSISTENT_SD.md) 生成持久整卡镜像，验证 `SDHCI: persistent Vela root on p2`、`df` 显示 `sd0`、写文件断电重启后仍在、删除大文件后块回收。注意 CV1800B 与 Duo 256M 的 pinmux 偏移不同（`pad_func` 按平台选择）。
+9. **文件系统 v2**：QEMU 已覆盖 68B `dinode`/15 IPB、双级间接、128 块日志、事务串行化与 768 MiB 镜像生成；实机 SD 卡上的首个写事务（挂载时日志头清零/后续文件写）仍需随 SDHCI 一起验证。
 
 ## 7. 调试与 QEMU 替代验证
 
 - `PLATFORM=qemu-ramdisk tools/test-qemu.sh`：覆盖 S-mode/OpenSBI/SBI 定时器/轮询控制台/内嵌 ramdisk/virtio-net/SSH/DHCP 单元路径（与 Duo 共享软件路径，但不覆盖 DWC2/CV1800B 硬件）。
-- `zig test kernel/net/ncm.zig`、`rndis.zig`、`dhcp.zig`：协议编解码单元测试。
+- `zig test kernel/net/ncm.zig`、`rndis.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig`：协议与 SD 文件系统探测单元测试。
 - `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe` 后检查（`--compression lzma` 为默认；若 FIT 内出现 `gzip`，V1 U-Boot 会因 `CONFIG_GZIP` 未启用而失败）：
   - `readelf -h zig-out/duo64/kernel.elf` 入口 `0x80200040`；
-  - `llvm-nm -n zig-out/duo64/kernel.elf | grep ' end$'` 应在 `0x83f40000` 以下（当前约 `0x80a89000`）；
+  - `llvm-nm -n zig-out/duo64/kernel.elf | grep -E ' (end|etext)$'`：`end=0x80aae898`、`etext=0x8021b000`，应远低于 `0x83f40000`；
   - `dumpimage -l zig-out/duo64/boot.sd` 应显示默认配置 `config-cv1800b_milkv_duo_sd`、第二配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`、`kernel-1`（Compression: lzma compressed）、`fdt-1`、`fdt-2`。
 - 硬件日志：`-Dlog-level=debug` 打开 `net`/DHCP 调试日志；DWC2 可在 `kernel/driver/dwc2_rndis.zig` 临时加 `log.debug`。
 - 若需调整板级参数：`kernel/platform.zig` 中 `phy_stop`、`duo_usb_net`、`net_ip/net_mask/net_mac`；USB PHY/时钟/复位集中在 `dwc2_rndis.zig` 的 `phyClockResetInit()`。
 
 ## 8. 已知限制
 
-- 根文件系统在 RAM 中，重启丢失；无 SDHCI 驱动，不挂载官方 p2 rootfs。
-- 仅使用主 C906 核与 UART0/DWC2；不管理/不启动第二颗 C906L、8051、TPU、摄像头、网口 PHY 等外设。
-- 64M 机型内存较小：内嵌 4 MiB ramfs + 内核约 9 MiB，剩余约 52 MiB 物理页；不适合运行大量进程/大文件缓存。
+- 默认根文件系统在 RAM 中，重启丢失；可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像，SDHCI 真机读写尚未验证，且无加密/权限隔离/fsck；官方 ext4 p2 默认不挂载、不改写。
+- 仅使用主 C906 核与 UART0/DWC2/SDHCI；不管理/不启动第二颗 C906L、8051、TPU、摄像头、网口 PHY 等外设。第二颗 C906L 只保留而不占用。
+- 64M 机型内存较小：内嵌 4 MiB ramfs（.bss 可写副本）+ 内核约 9.1 MiB 镜像，页分配器初始约 52.57 MiB；不适合运行大量进程/大文件缓存。SDHCI 持久化时数据在卡上，但文件系统缓存仍占少量 RAM（160 个 1 KiB 缓冲）。
 - 已实机验证启动、LED 心跳、DWC2 CDC-NCM 枚举、NCM 控制/通知、DHCP、SSH 登录（macOS 主机）；串口 UART0、RNDIS、Linux/Windows 主机、V2 官方基础卡与 Duo 256M 尚未实机验证，首次使用请按第 6 节检查。
 - SSH 安全边界（固定演示主机密钥、公开默认密码 `milkv`、无硬件熵源、单连接串行等）见 [SECURITY.md](../SECURITY.md)，本系统仅用于教学/实验与可信网络调试；不要暴露到不可信网络。
