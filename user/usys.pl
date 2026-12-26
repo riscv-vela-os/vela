@@ -44,4 +44,10 @@ entry("poll");
 entry("meminfo");
 entry("procinfo");
 entry("fsinfo");
+entry("pty");
+entry("ioctl");
+entry("connect");
+entry("rename");
+entry("lseek");
+entry("shutdown");
 

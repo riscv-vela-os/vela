@@ -130,6 +130,7 @@ pub const SockState = enum {
     closed,
     bound,
     listen,
+    syn_sent,
     syn_rcvd,
     established,
     fin_wait_1,
@@ -177,6 +178,11 @@ pub const Socket = struct {
     rto_retries: u8 = 0,
     time_wait_deadline: u32 = 0,
 
+    // True while a user File owns this socket.  Sockets whose connection
+    // ended but whose File is still open stay in the table in `.closed` state
+    // instead of being recycled underneath the owner.
+    owned: bool = false,
+
     // Listener state.
     parent: ?*Socket = null,
     accept_q: [accept_q_size]?*Socket = @splat(null),
@@ -196,6 +202,7 @@ var initialized = false;
 var net_ticks: u32 = 0;
 var ip_id: u16 = 1;
 var iss_counter: u32 = 0x13570000;
+var ephemeral_counter: u16 = 0;
 
 var our_mac: [6]u8 = platform.net_mac;
 var our_ip: [4]u8 = platform.net_ip;
@@ -272,6 +279,7 @@ fn resetSocket(s: *Socket) void {
     s.rto_ticks = tcp_rto_initial;
     s.rto_retries = 0;
     s.time_wait_deadline = 0;
+    s.owned = false;
     s.parent = null;
     s.accept_q = @splat(null);
     s.accept_len = 0;
@@ -297,7 +305,9 @@ pub fn allocSocket() ?*Socket {
 
 fn freeSocketLocked(s: *Socket) void {
     // Wake anyone sleeping on this socket before recycling it.
+    Process.wakeUp(@intFromPtr(&s.state));
     s.state = .free;
+    s.owned = false;
     s.peer_fin = false;
     s.fin_pending = false;
     s.fin_sent = false;
@@ -307,6 +317,60 @@ fn freeSocketLocked(s: *Socket) void {
     Process.wakeUp(@intFromPtr(&s.rx_len));
     Process.wakeUp(@intFromPtr(&s.tx_head));
     Process.wakeUp(@intFromPtr(&s.accept_q));
+}
+
+/// Terminate a connection.  If a File still owns the socket, leave the slot
+/// allocated in `.closed` state so the owner's pointer never dangles or gets
+/// reused by an unrelated connection; `net.close` recycles it when the File
+/// is finally closed.  Unowned sockets (accept-queue children, SYN_RCVD
+/// children, sockets already closed by their File) are freed immediately.
+fn finishSocketLocked(s: *Socket) void {
+    s.peer_fin = true;
+    s.fin_pending = false;
+    s.rto_deadline = 0;
+    if (s.owned) {
+        s.state = .closed;
+        s.fin_sent = false;
+        Process.wakeUp(@intFromPtr(&s.state));
+        Process.wakeUp(@intFromPtr(&s.rx_len));
+        Process.wakeUp(@intFromPtr(&s.tx_head));
+        Process.wakeUp(@intFromPtr(&s.accept_q));
+    } else {
+        freeSocketLocked(s);
+    }
+}
+
+// Loopback delivery queue.  Locally addressed TCP segments are queued here
+// and fed back into `tcpInput` from safe drain points; processing them inline
+// inside `tcpSendSegment` would recurse through the shared frame scratch
+// buffers and hold the net lock across nested senders.
+const loopback_slots = 16;
+var loopback_queue: [loopback_slots][max_frame]u8 = undefined;
+var loopback_len: [loopback_slots]usize = @splat(0);
+var loopback_head: usize = 0;
+var loopback_count: usize = 0;
+var loopback_work: [max_frame]u8 = undefined;
+
+fn loopbackEnqueue(seg: []const u8) void {
+    if (seg.len > max_frame or loopback_count >= loopback_slots) return;
+    const slot = (loopback_head + loopback_count) % loopback_slots;
+    @memcpy(loopback_queue[slot][0..seg.len], seg);
+    loopback_len[slot] = seg.len;
+    loopback_count += 1;
+}
+
+/// Deliver queued loopback TCP segments.  Must be called with `lock` held.
+fn drainLoopback() void {
+    var guard: usize = 0;
+    while (loopback_count > 0 and guard < 512) : (guard += 1) {
+        const slot = loopback_head;
+        const n = loopback_len[slot];
+        @memcpy(loopback_work[0..n], loopback_queue[slot][0..n]);
+        loopback_len[slot] = 0;
+        loopback_head = (loopback_head + 1) % loopback_slots;
+        loopback_count -= 1;
+        tcpInput(our_ip, loopback_work[0..n]);
+    }
 }
 
 fn nextIss() u32 {
@@ -350,12 +414,92 @@ pub fn listen(s: *Socket, backlog: i32) !void {
     s.state = .listen;
 }
 
+/// Allocate an unused local ephemeral port for an active TCP open.
+fn allocEphemeralPortLocked() ?u16 {
+    var tries: u32 = 0;
+    while (tries < 16384) : (tries += 1) {
+        ephemeral_counter +%= 1;
+        const candidate: u16 = 49152 + (ephemeral_counter % 16384);
+        var used = false;
+        for (&sockets) |*o| {
+            if (o.state == .free or o.state == .closed) continue;
+            if (o.local_port == candidate) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) return candidate;
+    }
+    return null;
+}
+
+/// Active open (TCP client connect).  Blocks until the peer accepts with
+/// SYN+ACK, sends RST, or the SYN retransmission budget is exhausted.
+pub fn connect(s: *Socket, remote_ip_in: [4]u8, remote_port: u16) !void {
+    if (remote_port == 0) return error.InvalidPort;
+    if (remote_ip_in[0] == 0 and remote_ip_in[1] == 0 and remote_ip_in[2] == 0 and remote_ip_in[3] == 0) {
+        return error.InvalidAddress;
+    }
+    // 127.0.0.0/8 is this host.  Normalize it to our interface address so the
+    // loopback connection's checksum pseudo-header and 4-tuple stay coherent.
+    const remote_ip: [4]u8 = if (remote_ip_in[0] == 127) our_ip else remote_ip_in;
+
+    lock.acquire();
+    defer lock.release();
+
+    if (s.state != .closed and s.state != .bound) return error.InvalidState;
+    if (s.local_port == 0) {
+        s.local_port = allocEphemeralPortLocked() orelse return error.NoPortAvailable;
+    } else {
+        for (&sockets) |*o| {
+            if (o != s and o.local_port == s.local_port and
+                (o.state == .bound or o.state == .listen or o.state == .syn_sent or
+                    o.state == .established))
+            {
+                return error.AddressInUse;
+            }
+        }
+    }
+
+    s.remote_ip = remote_ip;
+    s.remote_port = remote_port;
+    s.iss = nextIss();
+    s.snd_una = s.iss;
+    s.snd_nxt = s.iss +% 1;
+    s.rcv_nxt = 0;
+    s.snd_wnd = 0;
+    s.peer_fin = false;
+    s.fin_pending = false;
+    s.fin_sent = false;
+    s.rx_head = 0;
+    s.rx_len = 0;
+    s.tx_head = 0;
+    s.tx_len = 0;
+    s.rto_ticks = tcp_rto_initial;
+    s.rto_retries = 0;
+    s.state = .syn_sent;
+    s.rto_deadline = net_ticks + s.rto_ticks;
+    tcpSendFromSocket(s, s.iss, 0, tcp_syn, &.{}, true);
+    drainLoopback();
+
+    while (s.state == .syn_sent) {
+        if (Process.currentOrNull()) |p| {
+            if (p.isKilled()) return error.ProcIsKilled;
+        }
+        Process.sleep(@intFromPtr(&s.state), &lock);
+        drainLoopback();
+    }
+    if (s.state == .established) return;
+    return error.ConnectionFailed;
+}
+
 /// Blocking accept.  Returns a new socket in the established state.
 pub fn accept(s: *Socket) !*Socket {
     lock.acquire();
     defer lock.release();
 
     if (s.state != .listen) return error.InvalidState;
+    drainLoopback();
 
     while (s.accept_len == 0) {
         if (s.state != .listen) return error.Closed;
@@ -363,6 +507,7 @@ pub fn accept(s: *Socket) !*Socket {
             if (p.isKilled()) return error.ProcIsKilled;
         }
         Process.sleep(@intFromPtr(&s.accept_q), &lock);
+        drainLoopback();
     }
 
     const child = s.accept_q[0].?;
@@ -393,6 +538,7 @@ pub fn socketRead(s: *Socket, virt_addr: u64, len: u32) !u32 {
     lock.acquire();
     defer lock.release();
 
+    drainLoopback();
     while (s.rx_len == 0) {
         if (s.peer_fin or s.state == .free or s.state == .closed or s.state == .bound or s.state == .listen) {
             return 0; // EOF or not connected
@@ -402,6 +548,7 @@ pub fn socketRead(s: *Socket, virt_addr: u64, len: u32) !u32 {
             if (p.isKilled()) return error.ProcIsKilled;
         }
         Process.sleep(@intFromPtr(&s.rx_len), &lock);
+        drainLoopback();
     }
 
     var done: u32 = 0;
@@ -438,7 +585,13 @@ pub fn socketWrite(s: *Socket, virt_addr: u64, len: u32) !u32 {
 
         const free = tx_buf_size - s.tx_len;
         if (free == 0) {
-            // Wake-ups happen when ACKs free transmit buffer space.
+            // Wake-ups happen when ACKs free transmit buffer space.  Local
+            // peers need a drain pass because their ACK is queued, not
+            // delivered from the NIC timer interrupt.
+            drainLoopback();
+            if (tx_buf_size - s.tx_len > 0) continue;
+            if (s.state != .established and s.state != .close_wait and
+                s.state != .fin_wait_1 and s.state != .fin_wait_2) continue;
             Process.wakeUp(@intFromPtr(&s.tx_head));
             Process.sleep(@intFromPtr(&s.tx_head), &lock);
             continue;
@@ -464,6 +617,7 @@ pub fn socketWrite(s: *Socket, virt_addr: u64, len: u32) !u32 {
 
         if (s.state == .established or s.state == .close_wait) {
             tcpSendDataLocked(s);
+            drainLoopback();
         }
     }
     return done;
@@ -473,6 +627,17 @@ pub fn socketWrite(s: *Socket, virt_addr: u64, len: u32) !u32 {
 pub fn close(s: *Socket) void {
     lock.acquire();
     defer lock.release();
+
+    if (!s.owned) {
+        // Never wrapped by a File (e.g. OOM during accept()) or already
+        // detached: recycle immediately.  A session-closing socket that was
+        // detached by a previous close is no longer referenced by anyone and
+        // is not passed here a second time.
+        if (s.state == .free) return;
+        finishSocketLocked(s);
+        return;
+    }
+    s.owned = false;
 
     switch (s.state) {
         .free, .closed => {
@@ -485,28 +650,50 @@ pub fn close(s: *Socket) void {
             // Abort children still in SYN_RCVD or waiting in the accept queue.
             for (&sockets) |*o| {
                 if (o != s and o.parent == s) {
-                    freeSocketLocked(o);
+                    finishSocketLocked(o);
                 }
             }
             var i: u32 = 0;
             while (i < s.accept_len) : (i += 1) {
                 if (s.accept_q[i]) |child| {
-                    freeSocketLocked(child);
+                    if (!child.owned) finishSocketLocked(child);
                     s.accept_q[i] = null;
                 }
             }
             freeSocketLocked(s);
         },
-        .syn_rcvd => {
+        .syn_sent, .syn_rcvd => {
             freeSocketLocked(s);
         },
-        .established, .close_wait => {
-            s.fin_pending = true;
-            tcpSendDataLocked(s);
+        .established, .close_wait, .fin_wait_1, .fin_wait_2 => {
+            if (!s.fin_pending and !s.fin_sent) {
+                s.fin_pending = true;
+                tcpSendDataLocked(s);
+                drainLoopback();
+            }
+            // Stay in the table until FIN/ACK timers finish; finishSocketLocked
+            // now sees owned=false and recycles the slot.
         },
-        .fin_wait_1, .fin_wait_2, .closing, .last_ack, .time_wait => {
+        .closing, .last_ack, .time_wait => {
             // Already closing; state machine will reclaim the entry.
         },
+    }
+}
+
+/// Half-close the write side (TCP FIN) while leaving the File/socket readable
+/// for the peer's remaining response data.  Used for forwarded channel EOF.
+pub fn shutdownWrite(s: *Socket) void {
+    lock.acquire();
+    defer lock.release();
+    switch (s.state) {
+        .established, .close_wait => {
+            if (!s.fin_pending and !s.fin_sent) {
+                s.fin_pending = true;
+                tcpSendDataLocked(s);
+                drainLoopback();
+            }
+        },
+        else => {},
     }
 }
 
@@ -515,6 +702,7 @@ pub fn pollReady(s: *Socket) u16 {
     lock.acquire();
     defer lock.release();
 
+    drainLoopback();
     var ev: u16 = 0;
     switch (s.state) {
         .free, .closed, .bound => ev |= pollhup,
@@ -924,6 +1112,10 @@ fn tcpSendSegment(
     sum = cksumAdd(sum, frame_buf[34 .. 34 + tcp_len]);
     wr16(frame_buf[34..], 16, @truncate(~@as(u32, rawFold(sum))));
 
+    if (ipEq(src_ip, &our_ip) and ipEq(dst_ip, &our_ip)) {
+        loopbackEnqueue(frame_buf[34 .. 34 + tcp_len]);
+        return;
+    }
     ipTransmit(dst_ip, total);
 }
 
@@ -1158,7 +1350,7 @@ fn tcpProcessAck(s: *Socket, ack: u32, window: u16) void {
                     s.time_wait_deadline = net_ticks + time_wait_ticks;
                 },
                 .last_ack => {
-                    freeSocketLocked(s);
+                    finishSocketLocked(s);
                     return;
                 },
                 else => {},
@@ -1208,7 +1400,7 @@ fn tcpInput(src_ip: [4]u8, seg: []const u8) void {
         // (typically reusing the ephemeral port while the old socket lingers
         // in FIN_WAIT/TIME_WAIT).  Recycle the old entry for the listener.
         if (s.state != .syn_rcvd and (flags & tcp_syn != 0) and (flags & tcp_ack == 0)) {
-            freeSocketLocked(s);
+            finishSocketLocked(s);
             maybe_conn = null;
         }
     }
@@ -1218,18 +1410,36 @@ fn tcpInput(src_ip: [4]u8, seg: []const u8) void {
             // Reset: abort the connection (and wake blocked readers/writers).
             if (s.state == .listen) return;
             if (s.state == .syn_rcvd) {
-                freeSocketLocked(s);
+                finishSocketLocked(s);
                 return;
             }
-            s.peer_fin = true;
-            s.fin_pending = false;
-            Process.wakeUp(@intFromPtr(&s.rx_len));
-            Process.wakeUp(@intFromPtr(&s.tx_head));
-            freeSocketLocked(s);
+            finishSocketLocked(s);
             return;
         }
 
         switch (s.state) {
+            .syn_sent => {
+                if (flags & tcp_ack == 0 or ack != s.snd_nxt) {
+                    // Stale/duplicate acknowledgement; keep waiting (or let
+                    // the SYN RTO retry).
+                    return;
+                }
+                if (flags & tcp_syn == 0) {
+                    // ACK without SYN is invalid for a half-open connection.
+                    return;
+                }
+                s.rcv_nxt = seq +% 1;
+                s.snd_una = ack;
+                s.snd_wnd = window;
+                s.rto_deadline = 0;
+                s.rto_retries = 0;
+                s.rto_ticks = tcp_rto_initial;
+                s.state = .established;
+                log.debug("outbound connection established port {d} <-> {d}", .{ s.local_port, s.remote_port });
+                tcpSendAck(s);
+                Process.wakeUp(@intFromPtr(&s.state));
+                // Fall through so payload/FIN is handled if present.
+            },
             .syn_rcvd => {
                 if (flags & tcp_syn != 0 and flags & tcp_ack == 0) {
                     // Retransmitted SYN.
@@ -1248,11 +1458,11 @@ fn tcpInput(src_ip: [4]u8, seg: []const u8) void {
                     const listener = s.parent;
                     if (listener) |l| {
                         if (!enqueueAccept(l, s)) {
-                            freeSocketLocked(s);
+                            finishSocketLocked(s);
                             return;
                         }
                     } else {
-                        freeSocketLocked(s);
+                        finishSocketLocked(s);
                         return;
                     }
                     // Fall through: the packet may carry data or FIN.
@@ -1308,6 +1518,9 @@ fn tcpInput(src_ip: [4]u8, seg: []const u8) void {
 
 fn retransmit(s: *Socket) void {
     switch (s.state) {
+        .syn_sent => {
+            tcpSendFromSocket(s, s.iss, 0, tcp_syn, &.{}, true);
+        },
         .syn_rcvd => {
             tcpSendSynAck(s);
         },
@@ -1339,12 +1552,24 @@ fn tcpTimers() void {
             .free, .closed, .bound, .listen => continue,
             .time_wait => {
                 if (@as(i32, @bitCast(net_ticks -% s.time_wait_deadline)) >= 0) {
-                    freeSocketLocked(s);
+                    finishSocketLocked(s);
+                }
+            },
+            .syn_sent => {
+                if (s.rto_deadline != 0 and @as(i32, @bitCast(net_ticks -% s.rto_deadline)) >= 0) {
+                    s.rto_retries += 1;
+                    if (s.rto_retries > 3) {
+                        finishSocketLocked(s);
+                        continue;
+                    }
+                    retransmit(s);
+                    s.rto_ticks = @min(s.rto_ticks * 2, tcp_rto_max);
+                    s.rto_deadline = net_ticks + s.rto_ticks;
                 }
             },
             .fin_wait_2 => {
                 if (@as(i32, @bitCast(net_ticks -% s.time_wait_deadline)) >= 0) {
-                    freeSocketLocked(s);
+                    finishSocketLocked(s);
                 } else if (s.rto_deadline != 0 and @as(i32, @bitCast(net_ticks -% s.rto_deadline)) >= 0) {
                     s.rto_deadline = 0;
                 }
@@ -1354,11 +1579,7 @@ fn tcpTimers() void {
                     s.rto_retries += 1;
                     if (s.rto_retries > 8) {
                         // Peer vanished; abort connection.
-                        s.peer_fin = true;
-                        s.fin_pending = false;
-                        Process.wakeUp(@intFromPtr(&s.rx_len));
-                        Process.wakeUp(@intFromPtr(&s.tx_head));
-                        freeSocketLocked(s);
+                        finishSocketLocked(s);
                         continue;
                     }
                     retransmit(s);
@@ -1425,5 +1646,7 @@ pub fn poll() void {
         handleFrame(rx_queue[slot][0..rx_queue_len[slot]]);
     }
 
+    tcpTimers();
+    drainLoopback();
     tcpTimers();
 }

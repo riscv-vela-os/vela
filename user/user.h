@@ -70,6 +70,12 @@ struct fsinfo {
 int meminfo(struct meminfo *);
 int procinfo(struct procinfo *, int max);
 int fsinfo(struct fsinfo *);
+int pty(int *fds);
+int ioctl(int fd, unsigned int request, void *arg);
+int connect(int fd, unsigned int ip, unsigned short port);
+int rename(const char *oldpath, const char *newpath);
+int lseek(int fd, int offset, int whence);
+int shutdown(int fd, int how);
 
 // ulib.c
 int stat(const char *, struct stat *);

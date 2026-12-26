@@ -7,17 +7,20 @@ const param = @import("../param.zig");
 const Process = @import("../process/Process.zig");
 const fs = @import("fs.zig");
 const net = @import("../net/net.zig");
+const tty_mod = @import("../tty.zig");
 const Stat = @import("stat.zig").Stat;
 
 const log = std.log.scoped(.fs);
 
-type: enum { none, pipe, inode, device, socket },
+type: enum { none, pipe, inode, device, socket, tty },
 ref: u32,
 readable: bool,
 writable: bool,
 pipe: ?*fs.Pipe,
 inode: ?*fs.Inode,
 socket: ?*net.Socket,
+tty: ?*tty_mod.Tty,
+tty_master: bool,
 offset: u32,
 major: u16,
 
@@ -59,6 +62,8 @@ var file_table = struct {
         .pipe = null,
         .inode = null,
         .socket = null,
+        .tty = null,
+        .tty_master = false,
         .offset = 0,
         .major = 0,
     }),
@@ -128,6 +133,10 @@ pub fn close(self: *Self) void {
         .socket => {
             assert(copy.socket != null);
             net.close(copy.socket.?);
+        },
+        .tty => {
+            assert(copy.tty != null);
+            tty_mod.closeEndpoint(copy.tty.?, copy.tty_master);
         },
         .none => {},
     }
@@ -200,6 +209,10 @@ pub fn read(self: *Self, user_virt_addr: u64, len: u32) !u32 {
         .socket => {
             return try net.socketRead(self.socket.?, user_virt_addr, len);
         },
+        .tty => {
+            assert(self.tty != null);
+            return try tty_mod.read(self.tty.?, self.tty_master, true, user_virt_addr, len);
+        },
         .none => {
             unreachable;
         },
@@ -270,6 +283,10 @@ pub fn write(self: *Self, user_virt_addr: u64, len: u32) !u32 {
         },
         .socket => {
             return try net.socketWrite(self.socket.?, user_virt_addr, len);
+        },
+        .tty => {
+            assert(self.tty != null);
+            return try tty_mod.write(self.tty.?, self.tty_master, true, user_virt_addr, len);
         },
         .none => {
             unreachable;

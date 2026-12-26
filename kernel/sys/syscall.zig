@@ -142,6 +142,12 @@ pub const SyscallID = enum(u64) {
     meminfo = 27,
     procinfo = 28,
     fsinfo = 29,
+    pty = 30,
+    ioctl = 31,
+    connect = 32,
+    rename = 33,
+    lseek = 34,
+    shutdown = 35,
 };
 
 pub fn syscall() !void {
@@ -192,6 +198,12 @@ pub fn syscall() !void {
         .meminfo => sysinfo.meminfo(),
         .procinfo => sysinfo.procinfo(),
         .fsinfo => sysinfo.fsinfo(),
+        .pty => sysfile.pty(),
+        .ioctl => sysfile.ioctl(),
+        .connect => sysnet.connect(),
+        .rename => sysfile.rename(),
+        .lseek => sysfile.lseek(),
+        .shutdown => sysnet.shutdown(),
     };
     trap_frame.a0 = result catch |err| {
         log.debug(

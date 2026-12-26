@@ -10,6 +10,7 @@ const elf = @import("../process/elf.zig");
 const Process = @import("../process/Process.zig");
 const riscv = @import("../riscv.zig");
 const syscall = @import("syscall.zig");
+const tty = @import("../tty.zig");
 
 //
 // File-system system calls.
@@ -32,6 +33,12 @@ const Error = error{
     DeviceMajorOutOfRange,
     ChdirOnNonDirectory,
     ArgcOverflow,
+    NotATty,
+    InvalidIoctl,
+    NoTtyAvailable,
+    InvalidRename,
+    InvalidOffset,
+    InvalidSeek,
 };
 
 pub fn reserveFileDescriptor(file: *fs.File) !usize {
@@ -513,4 +520,215 @@ pub fn pipe() !u64 {
     );
 
     return 0;
+}
+
+fn makeTtyFile(t: *tty.Tty, master: bool) !*fs.File {
+    const file = try fs.File.alloc();
+    errdefer file.close();
+    file.* = .{
+        .type = .tty,
+        .ref = 1,
+        .readable = true,
+        .writable = true,
+        .pipe = null,
+        .inode = null,
+        .socket = null,
+        .tty = t,
+        .tty_master = master,
+        .offset = 0,
+        .major = 0,
+    };
+    return file;
+}
+
+/// pty(int fds[2]) -> fds[0] = master (for sshd), fds[1] = slave (for the shell/tool).
+pub fn pty() !u64 {
+    const fds_addr = syscall.argument.as(u64, 0);
+    const proc = try Process.current();
+    const t = tty.create() catch return Error.NoTtyAvailable;
+
+    const master_file = makeTtyFile(t, true) catch |e| {
+        tty.closeEndpoint(t, true);
+        tty.closeEndpoint(t, false);
+        return e;
+    };
+    const slave_file = makeTtyFile(t, false) catch |e| {
+        master_file.close();
+        tty.closeEndpoint(t, false);
+        return e;
+    };
+    errdefer slave_file.close();
+    errdefer master_file.close();
+
+    const fd0 = try reserveFileDescriptor(master_file);
+    errdefer proc.opened_files[fd0] = null;
+    const fd1 = try reserveFileDescriptor(slave_file);
+    errdefer proc.opened_files[fd1] = null;
+
+    var user_fds = [2]i32{ @intCast(fd0), @intCast(fd1) };
+    try vm.uvm.copyFromKernel(proc.page_table.?, fds_addr, @ptrCast(&user_fds), @sizeOf(@TypeOf(user_fds)));
+    return 0;
+}
+
+/// Minimal Linux-compatible ioctl subset for PTY endpoints.
+pub fn ioctl() !u64 {
+    var file: *fs.File = undefined;
+    try syscall.argument.asOpenedFile(0, null, &file);
+    if (file.type != .tty) return Error.NotATty;
+    const request: u32 = syscall.argument.as(u32, 1);
+    const arg: u64 = syscall.argument.as(u64, 2);
+    const handled = tty.ioctl(file.tty.?, file.tty_master, request, arg) catch return Error.InvalidIoctl;
+    if (!handled) return Error.InvalidIoctl;
+    return 0;
+}
+
+fn writeDirEntry(parent: *fs.Inode, offset: u32, name: []const u8, inum: u16) !void {
+    var de = fs.DirEntry{ .inum = inum, .name = @splat(0) };
+    const n = @min(name.len, de.name.len);
+    @memcpy(de.name[0..n], name[0..n]);
+    const wrote = try parent.write(
+        false,
+        @intFromPtr(&de),
+        offset,
+        @sizeOf(fs.DirEntry),
+    );
+    if (wrote != @sizeOf(fs.DirEntry)) return Error.LookUpFailed;
+}
+
+/// Rename a regular file.  Directory rename is intentionally rejected; this
+/// is sufficient for atomic-save workflows and SFTP file renames without the
+/// cross-directory ".." and link-count hazards of moving directory trees.
+fn renameInParents(
+    old_parent: *fs.Inode,
+    old_name: []const u8,
+    new_parent: *fs.Inode,
+    new_name: []const u8,
+) !void {
+    const same_parent = old_parent == new_parent;
+    var first: *fs.Inode = old_parent;
+    var second: ?*fs.Inode = null;
+    if (same_parent) {
+        old_parent.lock();
+    } else if (@intFromPtr(old_parent) < @intFromPtr(new_parent)) {
+        old_parent.lock();
+        new_parent.lock();
+        first = old_parent;
+        second = new_parent;
+    } else {
+        new_parent.lock();
+        old_parent.lock();
+        first = new_parent;
+        second = old_parent;
+    }
+    defer {
+        if (second) |s| s.unlock();
+        first.unlock();
+        old_parent.put();
+        new_parent.put();
+    }
+
+    if (old_name.len == 0 or new_name.len == 0) return Error.InvalidRename;
+    if (mem.eql(u8, old_name, ".") or mem.eql(u8, old_name, "..") or
+        mem.eql(u8, new_name, ".") or mem.eql(u8, new_name, ".."))
+    {
+        return Error.InvalidRename;
+    }
+
+    var old_offset: u32 = 0;
+    const old_inode = old_parent.dirLookUp(old_name, &old_offset) orelse return Error.LookUpFailed;
+    defer old_inode.put();
+
+    old_inode.lock();
+    const old_is_dir = old_inode.dinode.type == .directory;
+    old_inode.unlock();
+    if (old_is_dir) return Error.InvalidRename;
+
+    var dest_offset: u32 = 0;
+    var dest_inode: ?*fs.Inode = null;
+    if (new_parent.dirLookUp(new_name, &dest_offset)) |di| {
+        if (di == old_inode) {
+            di.put();
+            return; // same path/hard link: POSIX no-op
+        }
+        di.lock();
+        const dest_is_dir = di.dinode.type == .directory;
+        di.unlock();
+        if (dest_is_dir) {
+            di.put();
+            return Error.InvalidRename;
+        }
+        dest_inode = di;
+    }
+    defer if (dest_inode) |di| di.put();
+
+    if (dest_inode != null) {
+        // Overwrite the existing directory entry in place: no directory growth
+        // and a single journaled write.
+        try writeDirEntry(new_parent, dest_offset, new_name, @intCast(old_inode.inum));
+    } else {
+        try new_parent.dirLink(new_name, old_inode.inum);
+    }
+
+    // Remove the old directory entry (in-place, no allocation).
+    try writeDirEntry(old_parent, old_offset, "", 0);
+
+    if (dest_inode) |di| {
+        di.lock();
+        defer di.unlock();
+        if (di.dinode.nlink == 0) return Error.InvalidRename;
+        di.dinode.nlink -= 1;
+        di.update();
+    }
+}
+
+pub fn rename() !u64 {
+    var old_buf: [param.max_path]u8 = undefined;
+    var new_buf: [param.max_path]u8 = undefined;
+    const old_slice = try syscall.argument.asCString(0, &old_buf);
+    const new_slice = try syscall.argument.asCString(1, &new_buf);
+
+    fs.journal.batch.begin();
+    defer fs.journal.batch.end();
+
+    var old_name: [fs.dir_size]u8 = undefined;
+    var new_name: [fs.dir_size]u8 = undefined;
+    const old_parent = try fs.path.toParentInode(old_slice, &old_name);
+    var old_owned = true;
+    errdefer if (old_owned) old_parent.put();
+    const new_parent = try fs.path.toParentInode(new_slice, &new_name);
+    old_owned = false;
+
+    try renameInParents(
+        old_parent,
+        mem.sliceTo(&old_name, 0),
+        new_parent,
+        mem.sliceTo(&new_name, 0),
+    );
+    return 0;
+}
+
+/// lseek(fd, offset, whence): minimal seek for regular files (SFTP READ/WRITE
+/// need explicit offsets).  whence: 0=SET, 1=CUR, 2=END; offset is signed for
+/// CUR/END.
+pub fn lseek() !u64 {
+    var file: *fs.File = undefined;
+    try syscall.argument.asOpenedFile(0, null, &file);
+    if (file.type != .inode) return Error.InvalidSeek;
+    const off_raw: i64 = syscall.argument.as(i64, 1);
+    const whence: u32 = syscall.argument.as(u32, 2);
+    const inode = file.inode orelse return Error.InvalidSeek;
+    inode.lock();
+    defer inode.unlock();
+    const size: i64 = @intCast(inode.dinode.size);
+    const new_off: i64 = switch (whence) {
+        0 => off_raw,
+        1 => @as(i64, file.offset) + off_raw,
+        2 => size + off_raw,
+        else => return Error.InvalidSeek,
+    };
+    if (new_off < 0 or new_off > @as(i64, std.math.maxInt(u32))) {
+        return Error.InvalidOffset;
+    }
+    file.offset = @intCast(new_off);
+    return @intCast(file.offset);
 }

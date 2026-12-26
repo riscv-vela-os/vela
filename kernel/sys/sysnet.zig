@@ -4,6 +4,7 @@ const std = @import("std");
 
 const fs = @import("../fs/fs.zig");
 const net = @import("../net/net.zig");
+const tty = @import("../tty.zig");
 const Process = @import("../process/Process.zig");
 const syscall = @import("syscall.zig");
 const sysfile = @import("sysfile.zig");
@@ -28,6 +29,7 @@ fn wrapSocket(s: *net.Socket) !u64 {
         net.close(s);
         return e;
     };
+    s.owned = true;
     file.type = .socket;
     file.readable = true;
     file.writable = true;
@@ -98,6 +100,9 @@ fn pollOne(fd: i32, events: u16) u16 {
         .socket => {
             ev = net.pollReady(file.socket.?);
         },
+        .tty => {
+            ev = tty.pollReady(file.tty.?, file.tty_master, events);
+        },
         .pipe => {
             ev = file.pipe.?.pollReady(file.writable);
         },
@@ -157,4 +162,34 @@ fn sleepTicks(ticks: u32) !void {
         if ((try Process.current()).isKilled()) return error.ProcIsKilled;
         Process.sleep(@intFromPtr(&trap.ticks), &trap.ticks_lock);
     }
+}
+
+/// connect(fd, ipv4_host_order, port) -> active TCP open.
+pub fn connect() !u64 {
+    var file: *fs.File = undefined;
+    try syscall.argument.asOpenedFile(0, null, &file);
+    if (file.type != .socket) return Error.NotASocket;
+    const ip: u32 = syscall.argument.as(u32, 1);
+    const port: u16 = syscall.argument.as(u16, 2);
+    const addr = [4]u8{
+        @truncate(ip >> 24),
+        @truncate(ip >> 16),
+        @truncate(ip >> 8),
+        @truncate(ip),
+    };
+    try net.connect(file.socket.?, addr, port);
+    return 0;
+}
+
+/// shutdown(fd, how): only SHUT_WR (1) is needed by the SSH server to
+/// propagate channel EOF to a forwarded TCP connection without losing the
+/// return data path.
+pub fn shutdown() !u64 {
+    var file: *fs.File = undefined;
+    try syscall.argument.asOpenedFile(0, null, &file);
+    if (file.type != .socket) return Error.NotASocket;
+    const how: u32 = syscall.argument.as(u32, 1);
+    if (how != 1) return Error.UnsupportedSocket;
+    net.shutdownWrite(file.socket.?);
+    return 0;
 }

@@ -15,6 +15,7 @@ const Process = @import("process/Process.zig");
 const scheduler = @import("process/scheduler.zig");
 const riscv = @import("riscv.zig");
 const trap = @import("trap.zig");
+const tty = @import("tty.zig");
 
 const log = std.log.scoped(.main);
 
@@ -41,6 +42,7 @@ pub fn main() callconv(.c) void {
         fs.Buffer.init();
         fs.Inode.init();
         fs.File.init();
+        tty.init();
         disk.init();
         net.init();
         Process.userInit();

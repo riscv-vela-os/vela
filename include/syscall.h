@@ -28,3 +28,9 @@
 #define SYS_meminfo 27
 #define SYS_procinfo 28
 #define SYS_fsinfo 29
+#define SYS_pty 30
+#define SYS_ioctl 31
+#define SYS_connect 32
+#define SYS_rename 33
+#define SYS_lseek 34
+#define SYS_shutdown 35

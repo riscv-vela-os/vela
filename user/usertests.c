@@ -4,6 +4,7 @@
 #include "include/param.h"
 #include "include/riscv.h"
 #include "include/stat.h"
+#include "include/tty.h"
 #include "include/types.h"
 #include "user/user.h"
 
@@ -2488,6 +2489,293 @@ void badarg(char *s) {
   exit(0);
 }
 
+
+// --- syscall regression tests for PTY, rename/lseek, and loopback TCP -----
+
+void ptytest(char *s) {
+  int fds[2];
+  struct vela_termios tio;
+  struct vela_winsize ws;
+  char buf[32];
+
+  if (pty(fds) < 0) {
+    printf("%s: pty failed\n", s);
+    exit(1);
+  }
+  if (ioctl(fds[1], TCGETS, &tio) < 0) {
+    printf("%s: TCGETS failed\n", s);
+    exit(1);
+  }
+  if ((tio.c_lflag & (ICANON | ECHO | ISIG)) != (ICANON | ECHO | ISIG)) {
+    printf("%s: default termios flags wrong %x\n", s, tio.c_lflag);
+    exit(1);
+  }
+  ws.ws_row = 33;
+  ws.ws_col = 99;
+  ws.ws_xpixel = 0;
+  ws.ws_ypixel = 0;
+  if (ioctl(fds[1], TIOCSWINSZ, &ws) < 0 || ioctl(fds[0], TIOCGWINSZ, &ws) < 0 ||
+      ws.ws_row != 33 || ws.ws_col != 99) {
+    printf("%s: winsize ioctl failed\n", s);
+    exit(1);
+  }
+
+  // Canonical mode: complete line is delivered to slave; echo goes to master.
+  if (write(fds[0], "abc\n", 4) != 4) {
+    printf("%s: master write failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if (read(fds[1], buf, sizeof(buf)) != 4 || memcmp(buf, "abc\n", 4) != 0) {
+    printf("%s: canonical read failed\n", s);
+    exit(1);
+  }
+  if (read(fds[0], buf, 16) != 5 || memcmp(buf, "abc\r\n", 5) != 0) {
+    printf("%s: echo read failed\n", s);
+    exit(1);
+  }
+
+  // Raw mode: bytes without newline are immediately available.
+  tio.c_lflag = 0;
+  if (ioctl(fds[1], TCSETS, &tio) < 0) {
+    printf("%s: TCSETS raw failed\n", s);
+    exit(1);
+  }
+  if (write(fds[0], "xy", 2) != 2) {
+    printf("%s: raw master write failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if (read(fds[1], buf, sizeof(buf)) != 2 || memcmp(buf, "xy", 2) != 0) {
+    printf("%s: raw read failed\n", s);
+    exit(1);
+  }
+
+  // Master-to-slave flow: slave write appears on master.
+  if (write(fds[1], "out", 3) != 3) {
+    printf("%s: slave write failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if (read(fds[0], buf, sizeof(buf)) != 3 || memcmp(buf, "out", 3) != 0) {
+    printf("%s: master read failed\n", s);
+    exit(1);
+  }
+  close(fds[0]);
+  close(fds[1]);
+
+  // Slot reuse after close.
+  if (pty(fds) < 0) {
+    printf("%s: second pty failed\n", s);
+    exit(1);
+  }
+  close(fds[0]);
+  close(fds[1]);
+}
+
+void renamelseektest(char *s) {
+  int fd, n;
+  char buf[32];
+  struct stat st;
+
+  unlink("rn_a");
+  unlink("rn_b");
+  unlink("rn_dir");
+  unlink("rn_dir/b");
+  fd = open("rn_a", O_CREATE | O_RDWR);
+  if (fd < 0) {
+    printf("%s: create failed\n", s);
+    exit(1);
+  }
+  if (write(fd, "hello world", 11) != 11) {
+    printf("%s: write failed\n", s);
+    exit(1);
+  }
+  if (lseek(fd, 6, 0) != 6) {
+    printf("%s: lseek set failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if ((n = read(fd, buf, sizeof(buf))) != 5 || memcmp(buf, "world", 5) != 0) {
+    printf("%s: lseek read failed %d\n", s, n);
+    exit(1);
+  }
+  if (lseek(fd, 0, 2) != 11) {
+    printf("%s: lseek end failed\n", s);
+    exit(1);
+  }
+  if (read(fd, buf, sizeof(buf)) != 0) {
+    printf("%s: read past eof should be 0\n", s);
+    exit(1);
+  }
+  if (lseek(fd, -5, 2) != 6) {
+    printf("%s: lseek end negative failed\n", s);
+    exit(1);
+  }
+  if (lseek(fd, -100, 1) != -1) {
+    printf("%s: negative lseek should fail\n", s);
+    exit(1);
+  }
+  close(fd);
+
+  fd = open("rn_b", O_CREATE | O_WRONLY);
+  if (fd < 0) {
+    printf("%s: create b failed\n", s);
+    exit(1);
+  }
+  write(fd, "old", 3);
+  close(fd);
+  if (rename("rn_a", "rn_b") < 0) {
+    printf("%s: rename overwrite failed\n", s);
+    exit(1);
+  }
+  if (stat("rn_a", &st) == 0) {
+    printf("%s: old name still exists\n", s);
+    exit(1);
+  }
+  fd = open("rn_b", O_RDONLY);
+  memset(buf, 0, sizeof(buf));
+  if (fd < 0 || (n = read(fd, buf, sizeof(buf))) != 11 || memcmp(buf, "hello world", 11) != 0) {
+    printf("%s: rename content wrong\n", s);
+    exit(1);
+  }
+  if (fd >= 0) close(fd);
+
+  if (mkdir("rn_dir") < 0) {
+    printf("%s: mkdir failed\n", s);
+    exit(1);
+  }
+  if (rename("rn_b", "rn_dir") != -1) {
+    printf("%s: rename onto dir should fail\n", s);
+    exit(1);
+  }
+  if (rename("rn_dir", "rn_c") != -1) {
+    printf("%s: rename dir should fail\n", s);
+    exit(1);
+  }
+  if (rename(".", "rn_c") != -1 || rename("rn_b", "..") != -1) {
+    printf("%s: rename dot should fail\n", s);
+    exit(1);
+  }
+  if (rename("rn_missing", "rn_c") != -1) {
+    printf("%s: rename missing should fail\n", s);
+    exit(1);
+  }
+  unlink("rn_b");
+  unlink("rn_dir");
+}
+
+void loopbacktest(char *s) {
+  int lfd, cfd, pfd[2], pid, st, n;
+  char buf[16];
+  struct stat sb;
+
+  unlink("lb_ok");
+  if ((lfd = socket(2, 1, 0)) < 0 || bind(lfd, 34567) < 0 || listen(lfd, 4) < 0) {
+    printf("%s: listen setup failed\n", s);
+    exit(1);
+  }
+  if (pipe(pfd) < 0) {
+    printf("%s: pipe failed\n", s);
+    exit(1);
+  }
+  pid = fork();
+  if (pid < 0) {
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if (pid == 0) {
+    close(pfd[0]);
+    int a = accept(lfd);
+    if (a < 0) exit(1);
+    char in[8];
+    memset(in, 0, sizeof(in));
+    if (read(a, in, 4) != 4 || memcmp(in, "ping", 4) != 0) exit(2);
+    if (write(a, "pong", 4) != 4) exit(3);
+    close(a);
+    // Second connection tests half-close propagation.
+    a = accept(lfd);
+    if (a < 0) exit(4);
+    memset(in, 0, sizeof(in));
+    // Read until EOF: data followed by FIN from shutdown(SHUT_WR).
+    int total = 0;
+    while ((n = read(a, in + total, sizeof(in) - total)) > 0) total += n;
+    if (total != 3 || memcmp(in, "req", 3) != 0) exit(5);
+    if (write(a, "done", 4) != 4) exit(6);
+    close(a);
+    close(lfd);
+    write(pfd[1], "ok", 2);
+    close(pfd[1]);
+    exit(0);
+  }
+  close(pfd[1]);
+
+  if ((cfd = socket(2, 1, 0)) < 0) {
+    printf("%s: client socket failed\n", s);
+    exit(1);
+  }
+  if (connect(cfd, 0x7f000001u, 34567) < 0) {
+    printf("%s: loopback connect failed\n", s);
+    exit(1);
+  }
+  if (write(cfd, "ping", 4) != 4) {
+    printf("%s: client write failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if ((n = read(cfd, buf, 4)) != 4 || memcmp(buf, "pong", 4) != 0) {
+    printf("%s: client read failed %d\n", s, n);
+    exit(1);
+  }
+  close(cfd);
+
+  // Second connection: half-close write, still receive response.
+  if ((cfd = socket(2, 1, 0)) < 0) {
+    printf("%s: client2 socket failed\n", s);
+    exit(1);
+  }
+  if (connect(cfd, 0x7f000001u, 34567) < 0) {
+    printf("%s: connect2 failed\n", s);
+    exit(1);
+  }
+  if (write(cfd, "req", 3) != 3 || shutdown(cfd, 1) < 0) {
+    printf("%s: half-close failed\n", s);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if ((n = read(cfd, buf, 4)) != 4 || memcmp(buf, "done", 4) != 0) {
+    printf("%s: response after half-close failed %d\n", s, n);
+    exit(1);
+  }
+  close(cfd);
+
+  // Connecting to an unused loopback port must fail fast (RST), not hang.
+  if ((cfd = socket(2, 1, 0)) < 0) {
+    printf("%s: client3 socket failed\n", s);
+    exit(1);
+  }
+  if (connect(cfd, 0x7f000001u, 34568) == 0) {
+    printf("%s: connect to closed port succeeded\n", s);
+    exit(1);
+  }
+  close(cfd);
+
+  wait(&st);
+  if (st != 0) {
+    printf("%s: server exited %d\n", s, st);
+    exit(1);
+  }
+  memset(buf, 0, sizeof(buf));
+  if (read(pfd[0], buf, 2) != 2 || memcmp(buf, "ok", 2) != 0) {
+    printf("%s: server sync missing\n", s);
+    exit(1);
+  }
+  close(pfd[0]);
+  close(lfd);
+  (void)sb;
+  (void)unlink;
+}
+
 struct test {
   void (*f)(char *);
   char *s;
@@ -2548,6 +2836,9 @@ struct test {
     {stacktest, "stacktest"},
     {nowrite, "nowrite"},
     {pgbug, "pgbug"},
+    {ptytest, "ptytest"},
+    {renamelseektest, "renamelseektest"},
+    {loopbacktest, "loopbacktest"},
     {sbrkbugs, "sbrkbugs"},
     {sbrklast, "sbrklast"},
     {sbrk8000, "sbrk8000"},
