@@ -1,8 +1,10 @@
 const param = @import("../param.zig");
+const platform = @import("../platform.zig");
 const riscv = @import("../riscv.zig");
 const Context = @import("context.zig").Context;
 const Cpu = @import("Cpu.zig");
 const Process = @import("Process.zig");
+const trap = @import("../trap.zig");
 
 extern fn swtch(a: *Context, b: *Context) void;
 
@@ -22,6 +24,12 @@ pub fn scheduler() void {
         // turned off; enable them to avoid a deadlock if all
         // processes are waiting.
         riscv.intrOn();
+        if (platform.is_duo) {
+            // Polled clock fallback: service 10 ms clock ticks from the
+            // scheduler as well, so networking/USB/LED keep working even if
+            // SBI timer interrupts stop re-arming after the first event.
+            trap.pollClock();
+        }
 
         var found = false;
         for (&Process.procs) |*proc| {
@@ -44,8 +52,12 @@ pub fn scheduler() void {
         }
 
         if (!found) {
-            // nothing to run; stop running on this core until an interrupt.
             riscv.intrOn();
+            if (platform.is_duo) {
+                // Do not sleep in wfi forever: loop back and poll the clock.
+                continue;
+            }
+            // nothing to run; stop running on this core until an interrupt.
             asm volatile ("wfi");
         }
     }

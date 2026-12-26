@@ -26,11 +26,22 @@ _entry:
         .text
         .global sbiSetTimer
 sbiSetTimer:
-        # a0 = stime (absolute)
+        # a0 = absolute stime (64-bit).
+        # Prefer the SBI v0.2 TIME extension (EID 0x54494D45), but fall back
+        # to the legacy v0.1 set_timer call (EID 0) if it is unsupported or
+        # returns an error.  Older vendor OpenSBI images only implement one
+        # or the other.
+        mv t0, a0
         li a1, 0
         li a6, 0
         li a7, 0x54494D45        # SBI TIME extension
         ecall
+        beqz a0, 1f
+        mv a0, t0
+        li a6, 0
+        li a7, 0                 # SBI v0.1 legacy set_timer
+        ecall
+1:
         ret
 
         .global sbiShutdown

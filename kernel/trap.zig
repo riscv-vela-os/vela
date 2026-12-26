@@ -2,6 +2,7 @@ const std = @import("std");
 
 const assert = @import("diag.zig").assert;
 const disk = @import("driver/disk.zig");
+const led = @import("driver/led.zig");
 const plic = @import("driver/plic.zig");
 const platform = @import("platform.zig");
 const uart = @import("driver/uart.zig");
@@ -33,7 +34,54 @@ pub var ticks: u32 = 0;
 
 pub fn init() void {
     ticks_lock.init("time");
+    clock_next = riscv.time.read() +% platform.tick_cycles;
     log.info("Trap initialized", .{});
+}
+
+/// Absolute `time` CSR value of the next 10 ms clock tick.  Shared between the
+/// hardware timer interrupt and the scheduler's polled fallback.
+var clock_next: u64 = 0;
+
+fn stieEnable() void {
+    riscv.sie.write(riscv.sie.read() | @intFromEnum(riscv.SieValue.stie));
+}
+
+fn stieDisable() void {
+    riscv.sie.write(riscv.sie.read() & ~@intFromEnum(riscv.SieValue.stie));
+}
+
+fn armTimer(deadline: u64) void {
+    if (platform.use_sbi_timer) {
+        // Match Linux's riscv_clock_next_event: enable STIE before asking SBI
+        // to program the next compare.  This avoids losing timer interrupts on
+        // environments that leave STIP/STIE in an unexpected state after a
+        // trap.
+        stieEnable();
+        sbiSetTimer(deadline);
+    } else {
+        riscv.stimecmp.write(deadline);
+    }
+}
+
+/// Perform one 10 ms clock tick.  Must run on CPU 0 with timer interrupts
+/// masked (either inside the trap handler or inside pollClock()).
+fn doClockTick() void {
+    // Blue LED heartbeat (official Duo blink.sh cadence).
+    led.tick();
+
+    ticks_lock.acquire();
+    ticks +%= 1;
+    Process.wakeUp(@intFromPtr(&ticks));
+    ticks_lock.release();
+
+    // Polled serial console and virtio disk on platforms without PLIC IRQs.
+    if (!platform.use_plic) {
+        uart.poll();
+        if (platform.use_virtio_disk) disk.intr();
+    }
+
+    // Networking is always polled from the clock tick.
+    net.poll();
 }
 
 /// set up to take exceptions and traps while in the kernel
@@ -183,34 +231,52 @@ pub export fn kernelTrap() callconv(.c) void {
 }
 
 fn clockIntr() void {
-    if (Cpu.id() == 0) {
-        {
-            ticks_lock.acquire();
-            defer ticks_lock.release();
+    // Linux's RISC-V timer driver masks STIE while handling the interrupt and
+    // enables it again just before programming the next SBI timer event.
+    if (platform.use_sbi_timer) stieDisable();
 
-            ticks +%= 1;
-            Process.wakeUp(@intFromPtr(&ticks));
+    const cpu0 = Cpu.id() == 0;
+    if (cpu0) {
+        const now = riscv.time.read();
+        if (clock_next == 0 or @as(i64, @bitCast(now -% clock_next)) >= 0) {
+            clock_next = now +% platform.tick_cycles;
+            doClockTick();
         }
-
-        // On polled platforms (Duo 256, qemu-sbi) the serial console and the
-        // network/USB gadgets are serviced from the 10 ms clock tick.
-        if (!platform.use_plic) {
-            uart.poll();
-            if (platform.use_virtio_disk) disk.intr();
-        }
-        // Networking is always polled from the clock tick (virtio-net on
-        // QEMU, DWC2 NCM/RNDIS gadget on the Duo 256).
-        net.poll();
     }
 
-    // Ask for the next timer interrupt.  Writing stimecmp (Sstc) also clears
-    // the pending interrupt; with SBI the SBI implementation does the same.
-    const next = riscv.time.read() +% platform.tick_cycles;
-    if (platform.use_sbi_timer) {
-        sbiSetTimer(next);
-    } else {
-        riscv.stimecmp.write(next);
+    const deadline = if (cpu0 and clock_next != 0)
+        clock_next
+    else
+        riscv.time.read() +% platform.tick_cycles;
+    armTimer(deadline);
+}
+
+/// Polled clock fallback for the Duo scheduler idle loop.  Some vendor
+/// OpenSBI/CLINT configurations only deliver the first S-mode timer event or
+/// stop re-arming from inside the trap.  When the scheduler has nothing to run
+/// it calls this routine; once a 10 ms deadline passes it performs the normal
+/// clock work (LED heartbeat, tick wakeups, UART/USB polling) with interrupts
+/// masked and tries to arm the hardware timer again.  This keeps the whole
+/// system functional even if timer interrupts stop after boot.
+pub fn pollClock() void {
+    if (!platform.is_duo or Cpu.id() != 0) return;
+
+    if (clock_next != 0) {
+        const now = riscv.time.read();
+        if (@as(i64, @bitCast(now -% clock_next)) < 0) return;
     }
+
+    riscv.intrDisablePush();
+    defer riscv.intrDisablePop();
+
+    const now = riscv.time.read();
+    if (clock_next != 0 and @as(i64, @bitCast(now -% clock_next)) < 0) return;
+
+    clock_next = now +% platform.tick_cycles;
+    doClockTick();
+    // Keep trying to revive the hardware timer as well.  If it starts firing
+    // again, clock_next prevents double ticks.
+    armTimer(clock_next);
 }
 
 pub fn detectInterruptSource() InterruptSource {

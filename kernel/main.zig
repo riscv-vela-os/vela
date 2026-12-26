@@ -5,6 +5,7 @@ const console = @import("console.zig");
 const diag = @import("diag.zig");
 const plic = @import("driver/plic.zig");
 const disk = @import("driver/disk.zig");
+const led = @import("driver/led.zig");
 const fs = @import("fs/fs.zig");
 const net = @import("net/net.zig");
 const kmem = @import("memory/kmem.zig");
@@ -22,6 +23,7 @@ var started = false;
 pub fn main() callconv(.c) void {
     const cpu_id = Cpu.id();
     if (cpu_id == 0) {
+        led.init();
         console.init();
         diag.init();
         kmem.init();

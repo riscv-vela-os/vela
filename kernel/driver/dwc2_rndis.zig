@@ -88,27 +88,62 @@ fn FIFO(n: u32) u32 {
 // GUSBCFG
 const GUSBCFG_PHYIF16: u32 = 1 << 3;
 const GUSBCFG_ULPI_UTMI_SEL: u32 = 1 << 4;
+const GUSBCFG_HNPCAP: u32 = 1 << 9;
+const GUSBCFG_SRPCAP: u32 = 1 << 8;
+const GUSBCFG_USBTRDTIM_MASK: u32 = 0xf << 10;
+const GUSBCFG_ULPI_FS_LS: u32 = 1 << 17;
+const GUSBCFG_ULPI_CLK_SUSP_M: u32 = 1 << 19;
 const GUSBCFG_FORCEHOSTMODE: u32 = 1 << 29;
 const GUSBCFG_FORCEDEVMODE: u32 = 1 << 30;
 const GUSBCFG_TOUTCAL_MASK: u32 = 0x7;
 
+// GAHBCFG
+const GAHBCFG_GLBL_INTR_EN: u32 = 1 << 0;
+const GAHBCFG_NP_TXF_EMP_LVL: u32 = 1 << 7;
+const GAHBCFG_P_TXF_EMP_LVL: u32 = 1 << 8;
+
 // GRSTCTL
 const GRSTCTL_AHBIDLE: u32 = 1 << 31;
+const GRSTCTL_CSFTRST_DONE: u32 = 1 << 29;
 const GRSTCTL_TXFFLSH: u32 = 1 << 5;
 const GRSTCTL_RXFFLSH: u32 = 1 << 4;
 const GRSTCTL_CSFTRST: u32 = 1 << 0;
+const DWC2_CORE_REV_4_20A: u32 = 0x420a;
 fn GRSTCTL_TXFNUM(x: u32) u32 {
     return (x & 0x1f) << 6;
 }
 
-// GINTSTS bits
+// GINTSTS / GINTMSK bits
 const GINTSTS_RXFLVL: u32 = 1 << 4;
+const GINTSTS_NPTXFEMP: u32 = 1 << 5;
+const GINTSTS_GINNAKEFF: u32 = 1 << 6;
+const GINTSTS_GOUTNAKEFF: u32 = 1 << 7;
+const GINTSTS_ERLYSUSP: u32 = 1 << 10;
+const GINTSTS_USBSUSP: u32 = 1 << 11;
 const GINTSTS_USBRST: u32 = 1 << 12;
 const GINTSTS_ENUMDONE: u32 = 1 << 13;
-const GINTSTS_USBSUSP: u32 = 1 << 11;
-const GINTSTS_WKUPINT: u32 = 1 << 31;
-const GINTSTS_ERLYSUSP: u32 = 1 << 10;
+const GINTSTS_IEPINT: u32 = 1 << 18;
+const GINTSTS_OEPINT: u32 = 1 << 19;
+const GINTSTS_RESETDET: u32 = 1 << 23;
+const GINTSTS_LPMTRANRCVD: u32 = 1 << 27;
 const GINTSTS_CONIDSTSCHNG: u32 = 1 << 28;
+const GINTSTS_SESSREQINT: u32 = 1 << 30;
+const GINTSTS_WKUPINT: u32 = 1 << 31;
+const GINTSTS_OTGINT: u32 = 1 << 2;
+
+const GINTMSK_INIT: u32 = GINTSTS_RXFLVL | GINTSTS_OEPINT | GINTSTS_IEPINT |
+    GINTSTS_USBRST | GINTSTS_ENUMDONE | GINTSTS_USBSUSP | GINTSTS_WKUPINT |
+    GINTSTS_ERLYSUSP | GINTSTS_CONIDSTSCHNG | GINTSTS_OTGINT |
+    GINTSTS_SESSREQINT | GINTSTS_RESETDET | GINTSTS_LPMTRANRCVD |
+    GINTSTS_GOUTNAKEFF | GINTSTS_GINNAKEFF;
+
+// DIEPMSK / DOEPMSK / DAINTMSK values used by Linux's non-DMA gadget init.
+const DIEPMSK_INIT: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) |
+    (1 << 4) | (1 << 7);
+const DOEPMSK_INIT: u32 = (1 << 1) | (1 << 2) | (1 << 3);
+// IN endpoints 0/1/2, OUT endpoints 0/2.
+const DAINTMSK_INIT: u32 = (1 << 0) | (1 << 1) | (1 << 2) |
+    (1 << 16) | (1 << 18);
 
 // GRXSTSP packet status values
 const PKTSTS_OUTNAK: u32 = 1;
@@ -173,24 +208,42 @@ fn DXEPTSIZ_XFERSIZE(x: u32) u32 {
 }
 
 // ---------------------------------------------------------------------------
-// FIFO layout (in 32-bit words)
+// FIFO layout (in 32-bit words; CV1800B/SG2002 have 3072 words of FIFO RAM)
 // ---------------------------------------------------------------------------
+//
+// RxFIFO 1024 words (4 KiB) matches the vendor FSBL UDC setup and is large
+// enough to hold a complete NCM NTB without NAKing mid-transfer.  EP1/EP2 have
+// dedicated TX FIFOs (dedicated-FIFO mode is enabled on this core); the unused
+// IN endpoints still get the documented 16-word minimum so their reset/default
+// allocations can never overlap ours.
 
 const rx_fifo_words: u32 = 1024; // 4 KiB shared receive FIFO
-const np_tx_words: u32 = 64; // EP0 IN non-periodic TX FIFO
-const ep1_tx_words: u32 = 32; // EP1 IN notify (unused, keeps the host happy)
-const ep2_tx_words: u32 = 256; // EP2 IN bulk (1 KiB)
+const np_tx_words: u32 = 64; // EP0 IN non-periodic TX FIFO (256 B)
+const ep1_tx_words: u32 = 64; // EP1 IN notify (16 B max packet)
+const ep2_tx_words: u32 = 512; // EP2 IN bulk (2 KiB)
+const ep3_tx_words: u32 = 16;
+const ep4_tx_words: u32 = 16;
+const ep5_tx_words: u32 = 16;
+const ep6_tx_words: u32 = 16;
 
 const np_tx_start: u32 = rx_fifo_words;
 const ep1_tx_start: u32 = np_tx_start + np_tx_words;
 const ep2_tx_start: u32 = ep1_tx_start + ep1_tx_words;
-const fifo_end: u32 = ep2_tx_start + ep2_tx_words;
+const ep3_tx_start: u32 = ep2_tx_start + ep2_tx_words;
+const ep4_tx_start: u32 = ep3_tx_start + ep3_tx_words;
+const ep5_tx_start: u32 = ep4_tx_start + ep4_tx_words;
+const ep6_tx_start: u32 = ep5_tx_start + ep5_tx_words;
+const fifo_end: u32 = ep6_tx_start + ep6_tx_words;
 
 // ---------------------------------------------------------------------------
 // Driver state
 // ---------------------------------------------------------------------------
 
 const max_bulk_out = rndis.max_transfer_size;
+// Advertise at most 3 KiB for NCM host->device NTBs so a full transfer plus
+// per-packet FIFO status words fits in the 4 KiB RxFIFO.
+const ncm_max_ntb_out: u32 = 3072;
+const bulk_out_xfer_limit: u32 = if (usb_ncm) ncm_max_ntb_out else rndis.max_transfer_size;
 const ep0_max_packet = 64;
 const tx_slots = 4;
 
@@ -217,6 +270,7 @@ var config_change_pending: bool = false;
 
 var ep0_state: Ep0State = .setup_wait;
 var setup_buf: [8]u8 = undefined;
+var setup_pending: bool = false;
 var ctrl_buf: [4096]u8 = undefined;
 var ctrl_len: usize = 0;
 var ctrl_pos: usize = 0;
@@ -356,6 +410,15 @@ fn phyClockResetInit() void {
     const clk_base = platform.clk_base;
     const rst_base = platform.rst_base;
 
+    // CLK_USB_33K is fixed-divided from clk_1m (CLK_EN_3 bit5, parent gate),
+    // and clk_1m divides the 25 MHz oscillator by 25 (REG_DIV_CLK_1M bits
+    // [21:16], one-based).  Linux's CCF enables clk_1m because it is
+    // CLK_IS_CRITICAL and the USB PHY requests the 33K "stb" clock; mirror
+    // that here so the PHY's 33 kHz clock is actually running.
+    wrPhys(clk_base + 0x0c, rdPhys(clk_base + 0x0c) | (1 << 5));
+    const div1m = rdPhys(clk_base + 0xfc);
+    wrPhys(clk_base + 0xfc, (div1m & ~@as(u32, 0x3f << 16)) | (25 << 16));
+
     wrPhys(clk_base + 0x04, rdPhys(clk_base + 0x04) | (0xF << 28));
     wrPhys(clk_base + 0x08, rdPhys(clk_base + 0x08) | 0x1);
     // CLK_BYP_0 bits 17/18 are bypass selects: 1 selects the 25 MHz XTAL and
@@ -375,7 +438,7 @@ fn phyClockResetInit() void {
     delayMs(1);
     wrPhys(usb_rst_addr, rdPhys(usb_rst_addr) | (1 << 11));
     wrPhys(phy_rst_addr, rdPhys(phy_rst_addr) | (1 << 26));
-    delayMs(1);
+    delayMs(5);
 
     // Top syscon USB PHY control (offset 0x48):
     //   bit1 = VBUS_POWER (clear for device mode)
@@ -398,8 +461,8 @@ const device_descriptor = [18]u8{
     0x00, 0x02, // bcdUSB 2.00
     0xEF, 0x02, 0x01, // IAD composite device
     64, // bMaxPacketSize0
-    0x25, 0x05, // idVendor 0x0525
-    0xA2, 0xA4, // idProduct 0xA4A2 (Linux g_ether RNDIS)
+    0x25, 0x05, // idVendor 0x0525 (NetChip / Linux ether gadget)
+    if (usb_ncm) 0xA1 else 0xA2, 0xA4, // 0xA4A1 CDC Ethernet/NCM, 0xA4A2 RNDIS
     0x00, 0x01, // bcdDevice 1.00
     1, 2, 3, // iManufacturer, iProduct, iSerial
     1, // bNumConfigurations
@@ -490,8 +553,9 @@ fn buildConfigDescriptor(out: []u8, high_speed: bool) usize {
         // Ethernet Networking functional descriptor: iMACAddress=4, no
         // statistics, wMaxSegmentSize=1514, no multicast/power filters.
         append.bytes(out, &p, &.{ 13, 0x24, 0x0F, 0x04, 0, 0, 0, 0, 0xEE, 0x05, 0, 0, 0 });
-        // NCM functional descriptor: NCM 1.00, capabilities = ETH_FILTER
-        append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x01 });
+        // NCM functional descriptor: NCM 1.00, capabilities =
+        // ETH_FILTER | CRC_MODE (matches Linux f_ncm).
+        append.bytes(out, &p, &.{ 6, 0x24, 0x1A, 0x00, 0x01, 0x11 });
         // Interrupt IN notification endpoint (16-byte max packet, 32 ms:
         // bInterval 9 at high speed = 2^8 * 125 us, 32 at full speed = 32 ms)
         const notify_interval: u8 = if (high_speed) 9 else 32;
@@ -551,6 +615,7 @@ fn ep0ArmSetup() void {
     wr(DOEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
     // EP0 IN is activated when we have data/status to send.
     wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP);
+    setup_pending = false;
     ep0_state = .setup_wait;
 }
 
@@ -578,9 +643,9 @@ fn ep0StatusIn() void {
 fn ep0SendNextDataIn() void {
     if (ctrl_pos < ctrl_len) {
         const chunk: usize = @min(@as(usize, ep0_max_packet), ctrl_len - ctrl_pos);
-        writeFifoWords(0, ctrl_buf[ctrl_pos .. ctrl_pos + chunk]);
         wr(DIEPTSIZ(0), DXEPTSIZ_PKTCNT(1) | DXEPTSIZ_XFERSIZE(@intCast(chunk)));
         wr(DIEPCTL(0), D0EPCTL_MPS_64 | DXEPCTL_USBACTEP | DXEPCTL_CNAK | DXEPCTL_EPENA);
+        writeFifoWords(0, ctrl_buf[ctrl_pos .. ctrl_pos + chunk]);
         ctrl_pos += chunk;
         ep0_data_in_started = true;
         ep0_state = .data_in;
@@ -631,7 +696,7 @@ fn ncmBuildNtbParameters(out: []u8) usize {
     std.mem.writeInt(u16, out[10..12], 0, .little); // wNdpInPayloadRemainder
     std.mem.writeInt(u16, out[12..14], 4, .little); // wNdpInAlignment
     std.mem.writeInt(u16, out[14..16], 0, .little); // wPadding1
-    std.mem.writeInt(u32, out[16..20], max_bulk_out, .little); // dwNtbOutMaxSize
+    std.mem.writeInt(u32, out[16..20], ncm_max_ntb_out, .little); // dwNtbOutMaxSize
     std.mem.writeInt(u16, out[20..22], 4, .little); // wNdpOutDivisor
     std.mem.writeInt(u16, out[22..24], 0, .little); // wNdpOutPayloadRemainder
     std.mem.writeInt(u16, out[24..26], 4, .little); // wNdpOutAlignment
@@ -669,7 +734,7 @@ fn ncmControlIn(req: u8, wlength: u16, handled: *bool) void {
 
 fn ncmControlOutNoData(req: u8, wvalue: u16) bool {
     switch (req) {
-        0x21 => { // SET_ETHERNET_PACKET_FILTER
+        0x43 => { // USB_CDC_SET_ETHERNET_PACKET_FILTER
             ncm_packet_filter = wvalue;
             return true;
         },
@@ -914,7 +979,7 @@ fn dataEndpointsActive() bool {
 
 fn armBulkOut() void {
     if (!dataEndpointsActive()) return;
-    const size: u32 = max_bulk_out;
+    const size: u32 = bulk_out_xfer_limit;
     const packets: u32 = (size + bulk_mps - 1) / bulk_mps;
     const dpid = rd(DOEPCTL(2)) & DXEPCTL_DPID;
     wr(DOEPTSIZ(2), DXEPTSIZ_PKTCNT(packets) | DXEPTSIZ_XFERSIZE(size));
@@ -1199,7 +1264,16 @@ fn handleRxFifo() void {
             PKTSTS_SETUPRX => {
                 if (epnum == 0 and bcnt >= 8) {
                     readFifoWords(0, setup_buf[0..]);
-                    handleSetup();
+                    setup_pending = true;
+                    var extra: usize = bcnt - 8;
+                    if (extra > 0) {
+                        var tmp: [64]u8 = undefined;
+                        while (extra > 0) {
+                            const n = @min(extra, tmp.len);
+                            readFifoWords(0, tmp[0..n]);
+                            extra -= n;
+                        }
+                    }
                 } else if (bcnt > 0) {
                     // Unexpected setup data: drain.
                     var tmp: [64]u8 = undefined;
@@ -1209,6 +1283,12 @@ fn handleRxFifo() void {
                         readFifoWords(epnum, tmp[0..n]);
                         left -= n;
                     }
+                }
+            },
+            PKTSTS_SETUPDONE => {
+                if (epnum == 0 and setup_pending) {
+                    setup_pending = false;
+                    handleSetup();
                 }
             },
             PKTSTS_OUTRX => {
@@ -1267,7 +1347,7 @@ fn handleRxFifo() void {
                     handleBulkOutDone();
                 }
             },
-            PKTSTS_SETUPDONE, PKTSTS_OUTNAK => {},
+            PKTSTS_OUTNAK => {},
             else => {
                 if (bcnt > 0 and pktsts == PKTSTS_OUTRX) {}
             },
@@ -1288,6 +1368,7 @@ fn handleBusReset() void {
     tx_tail = 0;
     bulk_out_len = 0;
     ctrl_len = 0;
+    setup_pending = false;
     rndis_resp_ready = false;
     rndis.resetState();
     rndis.packet_filter = 0;
@@ -1325,8 +1406,12 @@ fn pollBusEvents() void {
         wr(GINTSTS, GINTSTS_ENUMDONE);
         handleEnumDone();
     }
-    if (sts & (GINTSTS_USBSUSP | GINTSTS_WKUPINT | GINTSTS_ERLYSUSP | GINTSTS_CONIDSTSCHNG) != 0) {
-        wr(GINTSTS, sts & (GINTSTS_USBSUSP | GINTSTS_WKUPINT | GINTSTS_ERLYSUSP | GINTSTS_CONIDSTSCHNG));
+    const other = GINTSTS_USBSUSP | GINTSTS_WKUPINT | GINTSTS_ERLYSUSP |
+        GINTSTS_CONIDSTSCHNG | GINTSTS_GOUTNAKEFF | GINTSTS_GINNAKEFF |
+        GINTSTS_SESSREQINT | GINTSTS_RESETDET | GINTSTS_LPMTRANRCVD |
+        GINTSTS_OTGINT | GINTSTS_NPTXFEMP;
+    if (sts & other != 0) {
+        wr(GINTSTS, sts & other);
     }
 }
 
@@ -1334,40 +1419,82 @@ fn pollBusEvents() void {
 // Core initialisation
 // ---------------------------------------------------------------------------
 
-fn coreInit() void {
-    // Wait for AHB idle, then soft-reset the core.
+/// Core soft reset matching Linux dwc2_core_reset().  DWC2 4.20a (the core in
+/// CV1800B/SG2002) does not signal completion by clearing CSFTRST; it raises
+/// GRSTCTL.CSFTRST_DONE (bit 29), after which software must clear CSFTRST and
+/// write CSFTRST_DONE back.  Waiting only for bit 0 to clear leaves the newer
+/// core stuck in soft reset, so no USB device ever enumerates.
+fn softResetCore() void {
+    const rev = rd(GSNPSID) & 0xffff;
     _ = waitRegSet(GRSTCTL, GRSTCTL_AHBIDLE, 200000);
     wr(GRSTCTL, rd(GRSTCTL) | GRSTCTL_CSFTRST);
-    _ = waitRegClear(GRSTCTL, GRSTCTL_CSFTRST, 200000);
-    delayUs(100);
-
-    // Force device mode; slave FIFO mode, no DMA, polled status.
-    wr(GAHBCFG, 0);
-    var usbcfg = rd(GUSBCFG);
-    usbcfg &= ~(GUSBCFG_FORCEHOSTMODE | GUSBCFG_FORCEDEVMODE | GUSBCFG_TOUTCAL_MASK |
-        GUSBCFG_ULPI_UTMI_SEL);
-    usbcfg |= GUSBCFG_FORCEDEVMODE | 7; // TOUTCAL = 7
-    // Match the UTMI data width reported by the core.
-    const hwcfg4 = rd(GHWCFG4);
-    const width = (hwcfg4 >> 14) & 0x3;
-    if (width == 1) {
-        usbcfg |= GUSBCFG_PHYIF16;
+    if (rev < DWC2_CORE_REV_4_20A) {
+        _ = waitRegClear(GRSTCTL, GRSTCTL_CSFTRST, 200000);
     } else {
-        usbcfg &= ~GUSBCFG_PHYIF16;
+        _ = waitRegSet(GRSTCTL, GRSTCTL_CSFTRST_DONE, 200000);
+        var greset = rd(GRSTCTL);
+        greset &= ~GRSTCTL_CSFTRST;
+        greset |= GRSTCTL_CSFTRST_DONE;
+        wr(GRSTCTL, greset);
     }
+    _ = waitRegSet(GRSTCTL, GRSTCTL_AHBIDLE, 200000);
+    delayUs(100);
+}
+
+fn coreInit() void {
+    softResetCore();
+
+    // Select the UTMI+ PHY interface and data width reported by GHWCFG4,
+    // mirroring Linux's dwc2_set_cv182x_params()/dwc2_hs_phy_init().  The
+    // CV182x PHY is 16-bit; "8 or 16" (field value 2) is treated as 16-bit.
+    const hwcfg4 = rd(GHWCFG4);
+    const utmi_width = (hwcfg4 >> 14) & 0x3;
+    const phy_is_16 = utmi_width != 0;
+
+    var usbcfg = rd(GUSBCFG);
+    const usbcfg_old = usbcfg;
+    usbcfg &= ~(GUSBCFG_ULPI_UTMI_SEL | GUSBCFG_PHYIF16);
+    if (phy_is_16) usbcfg |= GUSBCFG_PHYIF16;
+    usbcfg &= ~GUSBCFG_USBTRDTIM_MASK;
+    usbcfg |= (if (phy_is_16) @as(u32, 5) else 9) << 10;
+    if (usbcfg != usbcfg_old) {
+        wr(GUSBCFG, usbcfg);
+        softResetCore();
+        usbcfg = rd(GUSBCFG);
+    }
+
+    // Linux dwc2_phy_init(): for a UTMI PHY clear the ULPI-only FSLS and
+    // clock-suspend bits AFTER the post-PHY-configuration core reset.
+    usbcfg = rd(GUSBCFG);
+    usbcfg &= ~(GUSBCFG_ULPI_FS_LS | GUSBCFG_ULPI_CLK_SUSP_M);
+    // dwc2_hsotg_core_init_disconnected(): TOUTCAL = 7, drop HNP/SRP and force
+    // device mode (preserving the selected PHY width and turnaround time).
+    usbcfg &= ~(GUSBCFG_FORCEHOSTMODE | GUSBCFG_HNPCAP | GUSBCFG_SRPCAP |
+        GUSBCFG_TOUTCAL_MASK);
+    usbcfg |= GUSBCFG_FORCEDEVMODE | 7;
     wr(GUSBCFG, usbcfg);
     delayUs(100);
 
-    // Program FIFO sizes.
+    // Put the core into the disconnected state while it is configured.
+    wr(DCTL, rd(DCTL) | DCTL_SFTDISCON);
+    delayUs(100);
+
+    // Program all dedicated device FIFOs.  The core has 3072 words of FIFO
+    // RAM (reported by GHWCFG3); our layout uses fifo_end words starting at 0.
     wr(GRXFSIZ, rx_fifo_words);
     wr(GNPTXFSIZ, np_tx_start | (np_tx_words << 16));
     wr(DPTXFSIZN(1), ep1_tx_start | (ep1_tx_words << 16));
     wr(DPTXFSIZN(2), ep2_tx_start | (ep2_tx_words << 16));
+    wr(DPTXFSIZN(3), ep3_tx_start | (ep3_tx_words << 16));
+    wr(DPTXFSIZN(4), ep4_tx_start | (ep4_tx_words << 16));
+    wr(DPTXFSIZN(5), ep5_tx_start | (ep5_tx_words << 16));
+    wr(DPTXFSIZN(6), ep6_tx_start | (ep6_tx_words << 16));
     const total_words = (rd(GHWCFG3) >> 16) & 0xffff;
     wr(GDFIFOCFG, (total_words & 0xffff) | (fifo_end << 16));
     flushFifos();
 
-    // Clear interrupt status and masks; we poll.
+    // Clear interrupt status and configure masks like Linux's non-DMA gadget
+    // init.  We still poll raw status registers instead of taking IRQ 30.
     wr(GOTGINT, 0xffffffff);
     wr(GINTSTS, 0xffffffff);
     wr(GINTMSK, 0);
@@ -1375,24 +1502,27 @@ fn coreInit() void {
     wr(DIEPMSK, 0);
     wr(DOEPMSK, 0);
 
-    // High-speed capable device, 1 endpoint-mismatch count (DWC2 requirement).
+    // High-speed capable device, 1 endpoint-mismatch count.
     wr(DCFG, DCFG_DEVSPD_HS | DCFG_EPMISCNT_1);
 
-    // DWC2 power-on programming done handshake: pulse PWRONPRGDONE after
-    // initializing the core registers (Linux dwc2_core_init / vendor U-Boot).
+    // Slave FIFO mode without DMA; enable global interrupts and FIFO-empty
+    // level signalling (as Linux's non-DMA path does) so the core updates all
+    // endpoint/RX status bits we poll.
+    wr(GAHBCFG, GAHBCFG_GLBL_INTR_EN | GAHBCFG_NP_TXF_EMP_LVL |
+        GAHBCFG_P_TXF_EMP_LVL);
+    wr(DIEPMSK, DIEPMSK_INIT);
+    wr(DOEPMSK, DOEPMSK_INIT);
+    wr(DAINTMSK, DAINTMSK_INIT);
+    wr(GINTMSK, GINTMSK_INIT);
+
+    // DWC2 power-on programming done handshake.
     wr(DCTL, rd(DCTL) | DCTL_PWRONPRGDONE);
     delayUs(10);
     wr(DCTL, rd(DCTL) & ~DCTL_PWRONPRGDONE);
 
-    // Keep the soft disconnect asserted while arming EP0 and clearing global
-    // NAKs, hold it for at least 3 ms so the host sees a clean disconnect,
-    // then connect.
-    wr(DCTL, rd(DCTL) | DCTL_SFTDISCON);
-    delayMs(1);
-
+    // Arm EP0 for SETUP, clear global NAKs, keep soft-disconnect asserted for
+    // at least 3 ms so the host sees a clean attach, then connect.
     ep0ArmSetup();
-
-    // Clear global NAKs, then connect.
     wr(DCTL, rd(DCTL) | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
     delayMs(3);
     wr(DCTL, rd(DCTL) & ~DCTL_SFTDISCON);
@@ -1466,6 +1596,10 @@ pub fn poll(cb: *const fn (frame: []const u8) void) void {
     if (rd(DOEPINT(0)) != 0) {
         const ints = rd(DOEPINT(0));
         wr(DOEPINT(0), ints);
+    }
+    if (rd(DOEPINT(2)) != 0) {
+        const ints = rd(DOEPINT(2));
+        wr(DOEPINT(2), ints);
     }
     // NCM interrupt IN notification endpoint completion.
     if (usb_ncm and configured) {

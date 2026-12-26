@@ -325,7 +325,25 @@ pub const PteFlag = enum(u64) {
     w = 1 << 2,
     x = 1 << 3,
     u = 1 << 4, // user can access
+    g = 1 << 5, // global
+    a = 1 << 6, // accessed
+    d = 1 << 7, // dirty
 };
+
+/// T-Head C906/C910 PTE extension bits (official Linux 5.10
+/// arch/riscv/include/asm/pgtable-bits.h).  Normal cacheable RAM needs
+/// SHARE|BUF|CACHE; MMIO needs SHARE|SO (strong order) and no cache/buf.
+/// Without these bits a C906 mapping is non-cacheable/unbuffered at best and
+/// can fault on first access, which looks like a hang right after enabling
+/// paging.
+pub const pte_share: u64 = 1 << 60;
+pub const pte_buf: u64 = 1 << 61;
+pub const pte_cache: u64 = 1 << 62;
+pub const pte_so: u64 = 1 << 63;
+
+/// Bits preserved when copying a leaf PTE: standard bits 9:0 (V/R/W/X/U/G/A/D)
+/// plus the T-Head attribute bits.  Non-leaf PTEs only have V set.
+pub const pte_attr_mask: u64 = 0x3FF | (0x1F << 59);
 
 /// Physical Address to Page Table Entry
 pub inline fn pteFromPa(pa: u64) Pte {
@@ -335,9 +353,9 @@ pub inline fn pteFromPa(pa: u64) Pte {
 pub inline fn paFromPte(pte: Pte) u64 {
     return @as(u64, pte >> 10) << 12;
 }
-/// Page Table Entry flags
+/// Page Table Entry flags/attributes (needed when copying a leaf PTE).
 pub inline fn pteFlags(pte: Pte) u64 {
-    return @as(u64, pte & 0x3FF);
+    return @as(u64, pte & pte_attr_mask);
 }
 
 const px_mask = 0x1FF; // 9 bits

@@ -95,17 +95,33 @@ pub fn walkAddr(page_table: riscv.PageTable, virt_addr: u64) !u64 {
     return phy_addr;
 }
 
-/// Create PTEs for virtual addresses starting at va that refer to
-/// physical addresses starting at pa.
-/// va and size MUST be page-aligned.
-/// Returns true on success, false if walk() couldn't
-/// allocate a needed page-table page.
-pub fn mapPages(
+// Leaf PTE attributes for normal cacheable RAM/user pages.  Linux's
+// PAGE_KERNEL/PAGE_READ always set ACCESSED/DIRTY; on T-Head C906 we must also
+// set SHARE|BUF|CACHE (official pgtable-bits.h).  QEMU's generic Sv39 ignores
+// the T-Head bits, so only emit them on Duo builds.
+const leaf_ram_attrs: u64 = @intFromEnum(riscv.PteFlag.v) |
+    @intFromEnum(riscv.PteFlag.a) |
+    @intFromEnum(riscv.PteFlag.d) |
+    (if (platform.is_duo)
+        riscv.pte_share | riscv.pte_buf | riscv.pte_cache
+    else
+        0);
+
+// Leaf PTE attributes for MMIO (Linux PAGE_KERNEL_IO): strong-order,
+// shareable, non-cacheable, non-bufferable.  The UART, DWC2, syscon, GPIO,
+// PLIC and virtio registers must use this type once paging is enabled.
+const leaf_io_attrs: u64 = @intFromEnum(riscv.PteFlag.v) |
+    @intFromEnum(riscv.PteFlag.a) |
+    @intFromEnum(riscv.PteFlag.d) |
+    (if (platform.is_duo) riscv.pte_share | riscv.pte_so else 0);
+
+fn mapPagesAttrs(
     page_table: riscv.PageTable,
     virt_addr: u64,
     size: u64,
     phy_addr: u64,
     permission: u64,
+    leaf_attrs: u64,
 ) !void {
     assert(virt_addr % riscv.pg_size == 0);
     assert(size % riscv.pg_size == 0);
@@ -130,10 +146,32 @@ pub fn mapPages(
 
         pte_ptr.* = riscv.pteFromPa(
             phy_anchor,
-        ) | permission | @intFromEnum(
-            riscv.PteFlag.v,
-        );
+        ) | permission | leaf_attrs;
     }
+}
+
+/// Create PTEs for normal cacheable RAM/user mappings starting at va that
+/// refer to physical addresses starting at pa.  va and size MUST be
+/// page-aligned.
+pub fn mapPages(
+    page_table: riscv.PageTable,
+    virt_addr: u64,
+    size: u64,
+    phy_addr: u64,
+    permission: u64,
+) !void {
+    return mapPagesAttrs(page_table, virt_addr, size, phy_addr, permission, leaf_ram_attrs);
+}
+
+/// Create PTEs for MMIO mappings (uncached/strong-order on the Duo).
+pub fn mapIoPages(
+    page_table: riscv.PageTable,
+    virt_addr: u64,
+    size: u64,
+    phy_addr: u64,
+    permission: u64,
+) !void {
+    return mapPagesAttrs(page_table, virt_addr, size, phy_addr, permission, leaf_io_attrs);
 }
 
 /// Recursively free page-table pages.
@@ -178,7 +216,7 @@ pub const kvm = struct {
         );
 
         // uart register
-        kvm.map(
+        kvm.mapIo(
             kpgtbl,
             memlayout.uart0,
             memlayout.uart0,
@@ -187,7 +225,7 @@ pub const kvm = struct {
         );
 
         // virtio mmio disk interface
-        kvm.map(
+        kvm.mapIo(
             kpgtbl,
             memlayout.virtio0,
             memlayout.virtio0,
@@ -196,7 +234,7 @@ pub const kvm = struct {
         );
 
         // virtio mmio net interface (QEMU only; harmless mapping elsewhere)
-        kvm.map(
+        kvm.mapIo(
             kpgtbl,
             memlayout.virtio_net,
             memlayout.virtio_net,
@@ -205,7 +243,7 @@ pub const kvm = struct {
         );
 
         // PLIC
-        kvm.map(
+        kvm.mapIo(
             kpgtbl,
             memlayout.plic,
             memlayout.plic,
@@ -215,7 +253,7 @@ pub const kvm = struct {
 
         // CV1800B/SG2002 USB gadget registers and USB PHY syscon (Duo only).
         if (platform.use_dwc2_rndis) {
-            kvm.map(
+            kvm.mapIo(
                 kpgtbl,
                 memlayout.dwc2,
                 memlayout.dwc2,
@@ -224,11 +262,20 @@ pub const kvm = struct {
             );
             // Top syscon covers USB PHY (0x48), clock gates (0x3002000) and
             // reset controller (0x3003000).
-            kvm.map(
+            kvm.mapIo(
                 kpgtbl,
                 memlayout.usbphy_syscon,
                 memlayout.usbphy_syscon,
                 0x4000,
+                rw_permission,
+            );
+            // GPIOC (blue LED on GPIOC24, Duo 64M).  Pinmux 0x0300112c is
+            // already covered by the 16 KiB syscon mapping above.
+            kvm.mapIo(
+                kpgtbl,
+                memlayout.gpioc,
+                memlayout.gpioc,
+                0x1000,
                 rw_permission,
             );
         }
@@ -296,6 +343,23 @@ pub const kvm = struct {
         permission: u64,
     ) void {
         mapPages(
+            kpgtbl,
+            virt_addr,
+            size,
+            phy_addr,
+            permission,
+        ) catch unreachable;
+    }
+
+    /// add an MMIO mapping (strong-order / uncached on the Duo).
+    pub fn mapIo(
+        kpgtbl: riscv.PageTable,
+        virt_addr: u64,
+        phy_addr: u64,
+        size: u64,
+        permission: u64,
+    ) void {
+        mapIoPages(
             kpgtbl,
             virt_addr,
             size,

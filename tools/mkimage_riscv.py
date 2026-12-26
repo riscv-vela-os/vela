@@ -178,7 +178,9 @@ def build_fit(image_path, out_path, description, configs, default_name=None,
     f.begin("")
     f.prop_u32("timestamp", int(time.time()))
     f.prop_str("description", description)
-    f.prop_u32("#address-cells", 1)
+    # Official Duo FIT images use 64-bit (two-cell) load/entry addresses:
+    # root #address-cells = <2>, load/entry = <0 0x80200000>.
+    f.prop_u32("#address-cells", 2)
     f.begin("images")
     f.begin("kernel-1")
     f.prop_str("description", "vela kernel Image (" + compression + ")")
@@ -187,8 +189,8 @@ def build_fit(image_path, out_path, description, configs, default_name=None,
     f.prop_str("arch", "riscv")
     f.prop_str("os", "linux")
     f.prop_str("compression", compression)
-    f.prop_u32("load", 0x80200000)
-    f.prop_u32("entry", 0x80200000)
+    f.prop_u32("load", 0, 0x80200000)
+    f.prop_u32("entry", 0, 0x80200000)
     f.begin("hash-1")
     f.prop_str("algo", "crc32")
     f.prop("value", struct.pack(">I", kernel_crc))

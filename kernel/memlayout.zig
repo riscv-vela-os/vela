@@ -72,6 +72,10 @@ pub const dwc2 = platform.dwc2_base;
 pub const usbphy_syscon = platform.usbphy_syscon;
 pub const usbphy_offset = platform.usbphy_offset;
 
+// CV1800B pinmux and GPIO port C (blue LED GPIOC24 / sysfs GPIO 440).
+pub const pinmux = 0x03001000;
+pub const gpioc = 0x03022000;
+
 // Physical memory managed by the page allocator.
 pub const kernel_base = platform.kernel_base;
 pub const phy_stop = platform.phy_stop;
