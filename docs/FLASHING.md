@@ -41,7 +41,10 @@ shasum -a 256 -c SHA256SUMS
 如果只下载了其中一个文件，可只校验对应行，例如：
 
 ```bash
+# Linux
 grep 'vela-duo64-v1.0.0.img.zip' SHA256SUMS | sha256sum -c -
+# macOS
+grep 'vela-duo64-v1.0.0.img.zip' SHA256SUMS | shasum -a 256 -c -
 ```
 
 Windows 可用 PowerShell 计算并手工比对：
