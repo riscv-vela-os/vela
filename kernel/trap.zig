@@ -66,9 +66,6 @@ fn armTimer(deadline: u64) void {
 /// Perform one 10 ms clock tick.  Must run on CPU 0 with timer interrupts
 /// masked (either inside the trap handler or inside pollClock()).
 fn doClockTick() void {
-    // Blue LED heartbeat (official Duo blink.sh cadence).
-    led.tick();
-
     ticks_lock.acquire();
     ticks +%= 1;
     Process.wakeUp(@intFromPtr(&ticks));
@@ -101,6 +98,10 @@ pub fn userTrap() callconv(.c) void {
 
     const proc = Process.current() catch unreachable;
     const trap_frame = proc.trap_frame.?;
+
+    // Keep the Duo heartbeat independent of the SBI timer tick. This path
+    // runs on every syscall/interrupt from user space.
+    led.poll();
 
     // save user program counter
     trap_frame.epc = riscv.sepc.read();
@@ -212,6 +213,9 @@ pub export fn kernelTrap() callconv(.c) void {
     // interrupts should be disabled now
     assert(!riscv.intrGet());
 
+    // Also service the LED for traps taken while running kernel code or idle.
+    led.poll();
+
     const interrupt_source = detectInterruptSource();
     if (interrupt_source == .unknown) {
         // interrupt or trap from an unknown source
@@ -255,9 +259,9 @@ fn clockIntr() void {
 /// OpenSBI/CLINT configurations only deliver the first S-mode timer event or
 /// stop re-arming from inside the trap.  When the scheduler has nothing to run
 /// it calls this routine; once a 10 ms deadline passes it performs the normal
-/// clock work (LED heartbeat, tick wakeups, UART/USB polling) with interrupts
-/// masked and tries to arm the hardware timer again.  This keeps the whole
-/// system functional even if timer interrupts stop after boot.
+/// clock work (tick wakeups, UART/USB polling) with interrupts masked and tries
+/// to arm the hardware timer again. This keeps those services alive even if
+/// timer interrupts stop after boot.
 pub fn pollClock() void {
     if (!platform.is_duo or Cpu.id() != 0) return;
 

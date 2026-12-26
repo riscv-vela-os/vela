@@ -5,6 +5,7 @@ const Context = @import("context.zig").Context;
 const Cpu = @import("Cpu.zig");
 const Process = @import("Process.zig");
 const trap = @import("../trap.zig");
+const led = @import("../driver/led.zig");
 
 extern fn swtch(a: *Context, b: *Context) void;
 
@@ -25,9 +26,10 @@ pub fn scheduler() void {
         // processes are waiting.
         riscv.intrOn();
         if (platform.is_duo) {
-            // Polled clock fallback: service 10 ms clock ticks from the
-            // scheduler as well, so networking/USB/LED keep working even if
-            // SBI timer interrupts stop re-arming after the first event.
+            led.poll();
+            // Polled clock fallback: service 10 ms kernel ticks from the
+            // scheduler as well, so wakeups and networking/USB keep working
+            // even if SBI timer interrupts stop re-arming after the first event.
             trap.pollClock();
         }
 
