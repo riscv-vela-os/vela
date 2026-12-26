@@ -5,7 +5,14 @@ const vm = @import("../memory/vm.zig");
 const Process = @import("../process/Process.zig");
 const fs = @import("fs.zig");
 
-const pipe_size = 512;
+// A pipe is allocated from a single 4 KiB kernel page.  xv6's old 512-byte
+// ring capped pipe throughput to one SMB-style 10 ms scheduler tick per
+// buffer (about 50 KiB/s), which made multi-megabyte SSH/SFTP transfers
+// needlessly slow even though the allocation already occupies a full page.
+const pipe_size = 3840;
+comptime {
+    if (@sizeOf(@This()) > 4096) @compileError("Pipe must fit in one page");
+}
 
 lock: SpinLock,
 data: [pipe_size]u8,
@@ -64,7 +71,7 @@ pub fn close(self: *Self, writable: bool) void {
     if (free_pipe) kmem.free(@ptrCast(@alignCast(self)));
 }
 
-pub fn write(self: *Self, virt_addr: u64, len: u32) !u32 {
+pub fn write(self: *Self, virt_addr: u64, len: u32, nonblock: bool) !u32 {
     const proc = Process.current() catch unreachable;
 
     self.lock.acquire();
@@ -72,10 +79,14 @@ pub fn write(self: *Self, virt_addr: u64, len: u32) !u32 {
 
     var i: u32 = 0;
     while (i < len) {
-        if (self.read_open == false) return Error.NotOpened;
+        if (self.read_open == false) {
+            if (i == 0) return Error.NotOpened;
+            break;
+        }
         if (proc.isKilled()) return Error.ProcIsKilled;
 
         if (self.n_write == self.n_read + pipe_size) { // pipe is full
+            if (nonblock) break;
             Process.wakeUp(@intFromPtr(&self.n_read)); // wakeup readers
             Process.sleep(
                 @intFromPtr(&self.n_write),
@@ -101,16 +112,19 @@ pub fn write(self: *Self, virt_addr: u64, len: u32) !u32 {
 }
 
 /// Readiness for poll().  `writable` selects the write end.
-pub fn pollReady(self: *Self, writable: bool) u16 {
+pub fn pollReady(self: *Self, writable: bool, events: u16) u16 {
     self.lock.acquire();
     defer self.lock.release();
 
     const pollin: u16 = 0x0001;
+    const pollout: u16 = 0x0004;
     const pollerr: u16 = 0x0008;
     const pollhup: u16 = 0x0010;
 
     if (writable) {
         if (!self.read_open) return pollerr | pollhup;
+        if ((events & pollout) != 0 and self.n_write < self.n_read + pipe_size)
+            return pollout;
         return 0;
     }
     if (self.n_read != self.n_write) return pollin;

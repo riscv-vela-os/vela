@@ -60,6 +60,7 @@ const user_progs = [_][]const u8{
     "hostname",
     "touch",
     "cp",
+    "scp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -72,6 +73,14 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .riscv64,
         .os_tag = .freestanding,
         .abi = .none,
+    });
+    // Native Zig tools use software floating point: Vela's kernel does not
+    // enable/save the user FPU (sstatus.FS), so generated code must not use F/D.
+    const vela_soft = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv64,
+        .os_tag = .freestanding,
+        .abi = .none,
+        .cpu_features_sub = std.Target.riscv.featureSet(&.{ .f, .d }),
     });
 
     // board selection: qemu (M-mode, default), qemu-sbi / qemu-ramdisk
@@ -350,6 +359,70 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // vela-top (native Vela system monitor) ------------------------------------
+    var vela_top_bin_path: std.Build.LazyPath = undefined;
+    {
+        const vela_top_module = b.createModule(.{
+            .root_source_file = b.path("user/vela-top/main.zig"),
+            .target = vela_soft,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+            .code_model = .medium,
+            .omit_frame_pointer = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        });
+        const exe = b.addExecutable(.{
+            .name = "vela-top",
+            .root_module = vela_top_module,
+        });
+        vela_top_bin_path = exe.getEmittedBin();
+        exe.setLinkerScript(b.path("user/user.ld"));
+        exe.link_z_max_page_size = 4096;
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        exe.link_gc_sections = true;
+        exe.entry = .{ .symbol_name = "main" };
+        build_user_step.dependOn(&b.addInstallArtifact(exe, .{
+            .dest_dir = .{
+                .override = .{ .custom = "user" },
+            },
+        }).step);
+    }
+
+    // vela-ed (native Vela text editor) ----------------------------------------
+    var vela_ed_bin_path: std.Build.LazyPath = undefined;
+    {
+        const vela_ed_module = b.createModule(.{
+            .root_source_file = b.path("user/vela-ed/main.zig"),
+            .target = vela_soft,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+            .code_model = .medium,
+            .omit_frame_pointer = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        });
+        const exe = b.addExecutable(.{
+            .name = "vela-ed",
+            .root_module = vela_ed_module,
+        });
+        vela_ed_bin_path = exe.getEmittedBin();
+        exe.setLinkerScript(b.path("user/user.ld"));
+        exe.link_z_max_page_size = 4096;
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        exe.link_gc_sections = true;
+        exe.entry = .{ .symbol_name = "main" };
+        build_user_step.dependOn(&b.addInstallArtifact(exe, .{
+            .dest_dir = .{
+                .override = .{ .custom = "user" },
+            },
+        }).step);
+    }
+
     // fs.img ------------------------------------------------------------------
     {
         const rm_image_cmd = b.addSystemCommand(&.{ "rm", "-f", "fs.img" });
@@ -369,6 +442,8 @@ pub fn build(b: *std.Build) void {
             create_image_cmd.addFileArg(bin_path);
         }
         create_image_cmd.addFileArg(sshd_bin_path);
+        create_image_cmd.addFileArg(vela_top_bin_path);
+        create_image_cmd.addFileArg(vela_ed_bin_path);
         create_image_cmd.step.dependOn(build_mkfs_step);
 
         // Also place fs.img in the project root for QEMU and manual tools.
@@ -601,6 +676,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         host_test_mod.addImport("sshlib", sshlib_host);
+        host_test_mod.addCSourceFile(.{
+            .file = b.path("tools/host_sys.c"),
+            .flags = &[_][]const u8{"-Wall"},
+        });
         const ssh_host_test = b.addExecutable(.{
             .name = "ssh-host-test",
             .root_module = host_test_mod,

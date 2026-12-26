@@ -570,13 +570,22 @@ pub fn pty() !u64 {
     return 0;
 }
 
-/// Minimal Linux-compatible ioctl subset for PTY endpoints.
+/// Minimal Linux-compatible ioctl subset for PTY endpoints (plus FIONBIO).
 pub fn ioctl() !u64 {
     var file: *fs.File = undefined;
     try syscall.argument.asOpenedFile(0, null, &file);
-    if (file.type != .tty) return Error.NotATty;
     const request: u32 = syscall.argument.as(u32, 1);
     const arg: u64 = syscall.argument.as(u64, 2);
+    // FIONBIO: used by sshd to drain buffered channel input without ever
+    // blocking the SSH protocol loop on a full PTY input ring.
+    if (request == 0x5421) {
+        const proc = try Process.current();
+        var v: i32 = 0;
+        try vm.kvm.copyFromUser(proc.page_table.?, @ptrCast(&v), arg, @sizeOf(@TypeOf(v)));
+        file.nonblocking = v != 0;
+        return 0;
+    }
+    if (file.type != .tty) return Error.NotATty;
     const handled = tty.ioctl(file.tty.?, file.tty_master, request, arg) catch return Error.InvalidIoctl;
     if (!handled) return Error.InvalidIoctl;
     return 0;

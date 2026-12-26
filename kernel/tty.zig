@@ -35,6 +35,11 @@ pub const tiocspgrp: u32 = 0x5410;
 pub const tiocgwinsz: u32 = 0x5413;
 pub const tiocswinsz: u32 = 0x5414;
 
+pub const pollin: u16 = 0x0001;
+pub const pollout: u16 = 0x0004;
+pub const pollerr: u16 = 0x0008;
+pub const pollhup: u16 = 0x0010;
+
 pub const icanon: u32 = 0x0002;
 pub const echo_flag: u32 = 0x0008;
 pub const isig_flag: u32 = 0x0001;
@@ -263,8 +268,23 @@ fn handleMasterInputLocked(t: *Tty, b: u8) !void {
     }
 }
 
-/// Write bytes arriving from the SSH channel into the master side.
-fn masterWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32) !u32 {
+/// Bytes of input-ring space required to process one master byte without
+/// blocking.  Canonical newline/EOT flush the whole edit line into the ring;
+/// other line-discipline bytes only alter the 1 KiB canonical buffer.
+fn masterSpaceNeeded(t: *Tty, b: u8) u32 {
+    if (t.isig and b == 0x03) return 0;
+    if (!t.canonical) return 1;
+    switch (b) {
+        '\r', '\n' => return t.line_len + 1,
+        0x04 => return if (t.line_len > 0) t.line_len else 0,
+        else => return 0,
+    }
+}
+
+/// Write bytes arriving from the SSH channel into the master side.  In
+/// nonblocking mode returns the number of input bytes consumed (possibly 0)
+/// instead of sleeping when the slave-readable ring has no room.
+fn masterWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32, nonblock: bool) !u32 {
     var done: u32 = 0;
     var tmp: [64]u8 = undefined;
     while (done < len) {
@@ -272,10 +292,19 @@ fn masterWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32) !u32 {
         try Process.eitherCopyIn(&tmp, is_user_src, src_addr + done, chunk);
         var i: u32 = 0;
         while (i < chunk) : (i += 1) {
+            if (!self.slave_open) {
+                if (done > 0) return done;
+                return Error.NotConnected;
+            }
+            const b = tmp[i];
+            if (nonblock) {
+                const need = masterSpaceNeeded(self, b);
+                if (@as(u32, self.in_len) + need > in_capacity) return done;
+            }
             if (Process.currentOrNull()) |p| {
                 if (p.isKilled()) return Error.ProcIsKilled;
             }
-            handleMasterInputLocked(self, tmp[i]) catch |err| {
+            handleMasterInputLocked(self, b) catch |err| {
                 if (done > 0) return done;
                 return err;
             };
@@ -309,8 +338,8 @@ fn masterRead(self: *Tty, is_user_dst: bool, dst_addr: u64, len: u32) !u32 {
 }
 
 /// Write from the slave side (application output); blocks if the master has
-/// not drained the output ring yet.
-fn slaveWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32) !u32 {
+/// not drained the output ring yet, unless called in nonblocking mode.
+fn slaveWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32, nonblock: bool) !u32 {
     var done: u32 = 0;
     var tmp: [64]u8 = undefined;
     while (done < len) {
@@ -322,18 +351,19 @@ fn slaveWrite(self: *Tty, is_user_src: bool, src_addr: u64, len: u32) !u32 {
             if (p.isKilled()) return Error.ProcIsKilled;
         }
         if (self.out_len >= out_capacity) {
+            if (nonblock) return done;
             Process.wakeUp(@intFromPtr(&self.out_space));
             Process.sleep(@intFromPtr(&self.out_space), &lock);
             continue;
         }
-        const chunk: u32 = @min(len - done, @as(u32, tmp.len));
+        const free = out_capacity - self.out_len;
+        const chunk: u32 = @min(@min(len - done, @as(u32, tmp.len)), free);
         try Process.eitherCopyIn(&tmp, is_user_src, src_addr + done, chunk);
-        var i: u32 = 0;
-        while (i < chunk and self.out_len < out_capacity) : (i += 1) {
+        for (0..chunk) |i| {
             self.out_buf[(self.out_head + self.out_len) % out_capacity] = tmp[i];
             self.out_len += 1;
-            done += 1;
         }
+        done += chunk;
         Process.wakeUp(@intFromPtr(&self.out_len));
     }
     return done;
@@ -392,30 +422,38 @@ pub fn read(t: *Tty, master: bool, is_user_dst: bool, dst_addr: u64, len: u32) !
     return slaveRead(t, is_user_dst, dst_addr, len);
 }
 
-pub fn write(t: *Tty, master: bool, is_user_src: bool, src_addr: u64, len: u32) !u32 {
+pub fn write(t: *Tty, master: bool, is_user_src: bool, src_addr: u64, len: u32, nonblock: bool) !u32 {
     lock.acquire();
     defer lock.release();
     if (len == 0) return 0;
-    if (master) return masterWrite(t, is_user_src, src_addr, len);
-    return slaveWrite(t, is_user_src, src_addr, len);
+    if (master) return masterWrite(t, is_user_src, src_addr, len, nonblock);
+    return slaveWrite(t, is_user_src, src_addr, len, nonblock);
 }
 
-/// POLLIN/POLLHUP readiness for poll(2).  `events` contains requested bits.
+/// POLLIN/POLLOUT/POLLHUP readiness for poll(2).  `events` contains the
+/// requested bits.
 pub fn pollReady(t: *Tty, master: bool, events: u16) u16 {
     lock.acquire();
     defer lock.release();
-    const pollin: u16 = 0x0001;
-    const pollhup: u16 = 0x0010;
     var ev: u16 = 0;
-    if ((events & pollin) == 0) return 0;
 
     if (master) {
-        if (t.out_len > 0) ev |= pollin;
-        if (!t.slave_open) ev |= pollin | pollhup;
+        if ((events & pollin) != 0) {
+            if (t.out_len > 0) ev |= pollin;
+            if (!t.slave_open) ev |= pollin | pollhup;
+        }
+        if ((events & pollout) != 0 and t.in_len < in_capacity and t.slave_open) {
+            ev |= pollout;
+        }
         return ev;
     }
-    if (t.in_len > 0 or t.eof_pending) ev |= pollin;
-    if (!t.master_open) ev |= pollin | pollhup;
+    if ((events & pollin) != 0) {
+        if (t.in_len > 0 or t.eof_pending) ev |= pollin;
+        if (!t.master_open) ev |= pollin | pollhup;
+    }
+    if ((events & pollout) != 0 and t.out_len < out_capacity and t.master_open) {
+        ev |= pollout;
+    }
     return ev;
 }
 

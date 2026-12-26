@@ -2,21 +2,22 @@
 
 > 代码仓库：<https://github.com/riscv-vela-os/vela> · 安全说明：[SECURITY.md](SECURITY.md)
 >
-> 同组织生态工具（当前面向原生 Linux 终端，Vela OS 后端适配见各自 README 路线图）：<https://github.com/riscv-vela-os/vela-top>（Zig btop 风格监控器）· <https://github.com/riscv-vela-os/vela-ed>（Zig Vim 风格模态编辑器）
+> 同组织生态工具（已原生移植并默认打包进 Vela 系统）：<https://github.com/riscv-vela-os/vela-top>（Zig btop 风格监控器）· <https://github.com/riscv-vela-os/vela-ed>（Zig Vim 风格模态编辑器）
 
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
 - **目标平台**：Milk-V Duo（Sophgo CV1800B，T-Head C906 RV64GC，64 MiB DRAM）、Milk-V Duo 256M（SG2002，C906 RV64GC，256 MiB DRAM，管理 254 MiB）+ QEMU `virt`（自动化测试与开发）
-- **内核**：Zig 编写（S-mode 启动 / M-mode 测试启动、Sv39 虚拟内存、进程调度、陷阱、PLIC/SBI 定时器、日志文件系统、字符/管道/套接字文件、系统信息统计）
+- **内核**：Zig 编写（S-mode 启动 / M-mode 测试启动、Sv39 虚拟内存、进程调度、陷阱、PLIC/SBI 定时器、日志文件系统、PTY/终端行规程、管道/设备（含 `/dev/null`）/套接字文件、`rename`/`lseek`、系统信息统计）
 - **存储**：默认内嵌 4 MiB 可写 RAM 盘（掉电丢失）；可选 **SDHCI PIO 驱动 + microSD p2 持久根文件系统**（768 MiB、4096 inode、双级间接最大单文件约 64 MiB，显式生成镜像，探测失败自动回退 RAM 盘，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)）
-- **网络**：内核内置精简 TCP/IP（Ethernet/ARP/IPv4/ICMP/UDP/TCP 服务端 + DHCP 服务端）+ socket 系统调用
-- **SSH**：用户态 `sshd`，支持 OpenSSH 客户端密码登录、`exec` 与交互式 `pty`（`shell`）会话
+- **网络**：内核内置精简 TCP/IP（Ethernet/ARP/IPv4/ICMP/UDP、TCP 服务端与主动连接、`127/8` 回环、半关闭 `shutdown(SHUT_WR)`、DHCP 服务端）+ socket/`poll`/`connect`/`shutdown` 系统调用；管道为单页内 3840 字节环形缓冲
+- **SSH**：用户态 `sshd`（`user/sshd.zig` + `user/sshlib.zig`），支持 OpenSSH 客户端密码登录、`exec` 与交互式 `pty` 会话、客户端/服务端触发 rekey（服务端阈值 1 MiB）、TCP 端口转发（`ssh -L` / `ssh -R`）、SFTP v3 子系统（现代 OpenSSH `scp` 默认路径及 `sftp` 批处理）与 legacy SCP（`scp -O`，远程端由内置 `/scp` 实现）
 - **USB 网络（Duo 64M / Duo 256M）**：默认 **CDC-NCM + DHCP**（与官方 V1.1.2+ 镜像一致），可选 `-Dduo-usb-net=rndis` 构建 RNDIS；板端 IP 均为 `192.168.42.1`，主机自动获取 `192.168.42.x`
-- **常用命令与 Shell**：`top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`whoami`、`hostname` 等；交互式 shell 带路径提示符、历史、内建命令、跨目录命令查找
+- **常用命令与 Shell**：`top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`scp`、`whoami`、`hostname` 等；交互式 shell 在 SSH PTY 下提供 bash 风格行编辑（方向键/Home/End/Ctrl-A/E/U/K/W、Delete、UTF-8 删除）、Tab 补全、上下键与 `!!`/`!N` 历史、别名、引号/转义/`$VAR`/`${VAR}`/`$?`/`$$`/`~` 展开、`;`/`&&`/`||`/`|`/`&`/`()`、`<`/`>`/`>>`/`2>`/`2>>`/`2>&1` 重定向与内建命令；串口/管道非 PTY 时回退行模式并保留 `root@vela:<cwd># ` 提示符
+- **默认携带的原生工具**：`vela-top`（原生系统监控 TUI，读取 `meminfo`/`procinfo`/`fsinfo`，支持 `--once`/`--no-color`/`--delay`/`--iterations` 与交互按键）和 `vela-ed`（原生 Vim 风格模态文本编辑器，支持 `:w`/`:wq`/`:q` 等核心编辑与 `rename` 原子保存）；二者均为 Zig `ReleaseSafe`、stripped、软件浮点目标（内核不保存用户 FPU 状态），用户栈仍为 3 页
 - **默认凭据**：用户名 `root`，密码 `milkv`（与官方 Milk-V 镜像默认密码一致；在 `user/sshd.zig` 中修改）
 - **项目名称**：**Vela**（代码/主机名/命令标识统一使用小写 `vela`）
 
-> ⚠️ **安全提示**：这是教学/实验性质的操作系统。主机密钥是编译进内核的固定演示密钥，默认密码 `milkv` 公开且静态写入镜像；没有 rekey、端口转发、SCP/SFTP。`sshd` 启用了 Zig `ReleaseSafe` 运行时边界检查、常量时间密码/MAC 比较，并在单连接认证失败 6 次后断开，但仍**请勿暴露到不可信网络**。详见 [SECURITY.md](SECURITY.md) 与 [限制与安全](#限制与安全)。
+> ⚠️ **安全提示**：这是教学/实验性质的操作系统。SSH 主机密钥是编译进内核的固定演示密钥，默认密码 `milkv` 公开且静态写入镜像；虽已支持 rekey、端口转发、SFTP/legacy SCP 与 PTY shell，仍**没有**硬件 RNG、用户隔离/chroot、X11/agent、多会话或多用户认证，且端口转发监听所有接口、SFTP/SCP 以 root 直接读写根文件系统，`sshd` 单连接串行。启用了 Zig `ReleaseSafe` 运行时边界检查、常量时间密码/MAC 比较、单连接认证失败 6 次后断开；**请勿暴露到不可信网络**。详见 [SECURITY.md](SECURITY.md) 与 [限制与安全](#限制与安全)。
 >
 > Vela 是一个独立实现、基于 xv6 架构与接口的操作系统；硬件细节与验证清单见 [docs/DUO64.md](docs/DUO64.md)、[docs/DUO256.md](docs/DUO256.md)，对照官方文档的逐项合规排查见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 
@@ -38,7 +39,7 @@
 - **安全警告**：镜像含公开默认密码、固定演示 SSH 主机密钥且无硬件 RNG，仅适用于可信 USB 直连的教学/调试；不要将 USB 网卡桥接到局域网/公网，详见 [docs/FLASHING.md](docs/FLASHING.md) 与 [SECURITY.md](SECURITY.md)。
 - **验证状态**：Duo 64M 的启动、LED 心跳、CDC-NCM、DHCP 与 SSH 登录已在实机（macOS 主机）验证；Duo 256M 尚未实机验证（共享代码与构建产物已做 FIT/LZMA/DTB/整卡镜像校验）。
 
-> **开发分支（`main`）新增，尚未包含在 v1.0.0 Release 资产中**：Duo 256M 页分配器扩展到官方 DTB 的 254 MiB 边界（`0x8fe00000`，保留顶部 2 MiB `fast_image`）；新增可选 SDHCI p2 持久根文件系统、双级间接（单文件上限约 64 MiB）、128 块日志/160 块缓存与串行化写事务。默认整卡镜像仍与 v1.0.0 一样使用 RAM 根文件系统；持久化需用 `tools/make_persistent_sd.py` 显式生成 p2 镜像，SDHCI 实机读写尚待验证。详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
+> **开发分支（`main`）新增，尚未包含在 v1.0.0 Release 资产中（`v1.0.0` 资产保持不变）**：Duo 256M 页分配器扩展到官方 DTB 的 254 MiB 边界（`0x8fe00000`，保留顶部 2 MiB `fast_image`）；可选 SDHCI p2 持久根文件系统、双级间接（单文件上限约 64 MiB）、128 块日志/160 块缓存与串行化写事务；内核 PTY/回环 TCP/非阻塞管道、SSH rekey/转发/SFTP/legacy SCP、新版 bash 风格 shell，以及默认打包的 `vela-top`/`vela-ed` 原生移植。默认整卡镜像仍使用 RAM 根文件系统；持久化需用 `tools/make_persistent_sd.py` 显式生成 p2 镜像，SDHCI 实机读写尚待验证。详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
 
 ---
 
@@ -54,7 +55,7 @@
 ### 构建并启动
 
 ```bash
-zig build mkfs user image initcode kernel   # 构建 mkfs、用户程序（含 sshd）、fs.img、内核
+zig build mkfs user image initcode kernel   # 构建 mkfs、用户程序（sshd/scp/vela-top/vela-ed 等）、fs.img、内核
 zig build qemu                              # 启动 QEMU，串口是当前终端
 ```
 
@@ -84,11 +85,13 @@ root@vela:/# uname -a          # vela vela 1.0 riscv64
 root@vela:/# uptime            # 运行时长（10 ms tick）
 root@vela:/# mkdir d; cd d; pwd; cd -; history
 root@vela:/# help              # shell 内建命令与常用命令
+root@vela:/# vela-top --once --no-color   # 原生系统监控单帧输出
+root@vela:/# vela-ed file.txt             # 原生模态编辑器（:wq 保存退出）
 ```
 
 ### 自动端到端测试
 
-`tools/test-qemu.sh` 会重新构建、启动 QEMU、等待 `sshd` 就绪，并用真实的 OpenSSH 客户端验证 exec、交互式 pty、连续连接、常用命令、shell 内建与提示符：
+`tools/test-qemu.sh` 会重新构建、启动 QEMU、等待 `sshd` 就绪，并用真实的 OpenSSH/scp/sftp 客户端覆盖 14 组端到端测试：exec、交互式 pty、连续连接、常用命令、错误密码拒绝与重连、shell 语法/变量/重定向/`/dev/null`、行编辑/Tab 补全/别名/退出码、现代 SFTP `scp` 与 `sftp` 批处理、legacy `scp -O` 文件与递归目录、客户端与服务端 rekey、`ssh -L`/`-R` 端口转发，以及 `vela-top`/`vela-ed` 的启动、渲染与保存：
 
 ```bash
 tools/test-qemu.sh                                        # qemu 平台（M-mode + virtio-blk）
@@ -143,13 +146,13 @@ zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe
 
 | 产物目录 | `boot.sd`（官方启动流程使用） | 其他文件 |
 |---|---|---|
-| `zig-out/duo256/` | FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`；**LZMA** 内核（`load/entry=0x80200000`、CRC32）内嵌官方 `tools/duo256m.dtb`（SHA-256）；约 182 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 9.1 MB）、`boot.scr`（仅支持 legacy script/`booti` 的 U-Boot）、`kernel.elf` |
-| `zig-out/duo64/` | FIT 镜像，同时含 **V1** 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1`）与 **V2** 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2`），共用 **LZMA** `kernel-1`；内嵌官方 V1.1.4/V2.0.1 DTB；约 201 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 9.1 MB）、`boot.scr`（V1 stock U-Boot 不支持，见下）、`kernel.elf` |
+| `zig-out/duo256/` | FIT 镜像，配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`；**LZMA** 内核（`load/entry=0x80200000`、CRC32）内嵌官方 `tools/duo256m.dtb`（SHA-256）；约 337 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 8.85 MiB）、`boot.scr`（仅支持 legacy script/`booti` 的 U-Boot）、`kernel.elf` |
+| `zig-out/duo64/` | FIT 镜像，同时含 **V1** 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1`）与 **V2** 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2`），共用 **LZMA** `kernel-1`；内嵌官方 V1.1.4/V2.0.1 DTB；约 357 KiB | `boot-ncm.sd`/`boot-rndis.sd`、`Image`（约 8.85 MiB）、`boot.scr`（V1 stock U-Boot 不支持，见下）、`kernel.elf` |
 
 - 两个平台的 `Image` 都是 RISC-V Linux 风格平铺镜像：`0x80200000` 处 64 字节头（`code0 = jal x0,+64`、`RISCV\0\0\0` magic），入口 `0x80200040`，并含补零 BSS 与内嵌 4 MiB 根文件系统；`kernel.elf` 是同一内核 ELF，可 GDB 调试或 `bootelf`。
 - **FIT 压缩必须用 LZMA**：官方 Duo 64M V1.1.4 的 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`（V2 同样有 LZMA）；因此 `boot.sd` 的 `kernel-1` 使用与官方镜像相同格式的 LZMA（`LZMA_Alone`，props `0x5d`、dict `0x04000000`、未定长），已解压验证与 `Image` 完全一致。
-- Duo 64M 的内核只管理到 `0x83f40000`（`kernel/platform.zig` 中 `phy_stop`），不触碰顶部 `0xc0000` 的 C906L FreeRTOS 区，也不触碰低区 `0x80000000` 起的 OpenSBI/FSBL 保留区（SDK memmap 512 KiB；DTB memreserve V1 512 KiB / V2 256 KiB）；内核自身结束于 `0x80aae898`，页分配器初始可管理 13,457 页（约 52.57 MiB）。
-- Duo 256M 的 `phy_stop` 提升到 `0x8fe00000`（官方 DTB `memory@80000000` 的 254 MiB 边界），顶部 `0x8fe00000..0x90000000` 的 2 MiB `fast_image` 区不触碰；内核自身结束于 `0x80aae888`，页分配器初始可管理 62,289 页（约 243.32 MiB）。官方 DTB 里 `reserved-memory` 的 `cvifb`/`ion` 是 Linux 驱动的动态保留池描述，不是在启动前占用的固定物理区；本系统不运行这些驱动，固定保留区只有 `fast_image` 与低区 OpenSBI/FSBL。该 254 MiB 扩展尚未在 Duo 256M 实机验证。
+- Duo 64M 的内核只管理到 `0x83f40000`（`kernel/platform.zig` 中 `phy_stop`），不触碰顶部 `0xc0000` 的 C906L FreeRTOS 区，也不触碰低区 `0x80000000` 起的 OpenSBI/FSBL 保留区（SDK memmap 512 KiB；DTB memreserve V1 512 KiB / V2 256 KiB）；内核自身结束于 `0x80ada440`，页分配器初始可管理 13,413 页（约 52.39 MiB；v1.0.0 为 0x80aae898 / 13,457 页）。
+- Duo 256M 的 `phy_stop` 提升到 `0x8fe00000`（官方 DTB `memory@80000000` 的 254 MiB 边界），顶部 `0x8fe00000..0x90000000` 的 2 MiB `fast_image` 区不触碰；内核自身结束于 `0x80ad9438`，页分配器初始可管理 62,246 页（约 243.15 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 DTB 里 `reserved-memory` 的 `cvifb`/`ion` 是 Linux 驱动的动态保留池描述，不是在启动前占用的固定物理区；本系统不运行这些驱动，固定保留区只有 `fast_image` 与低区 OpenSBI/FSBL。该 254 MiB 扩展尚未在 Duo 256M 实机验证。
 - Duo 64M 的 USB PHY/时钟/复位寄存器布局与 SG2002 相同（依据主线 Linux `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c`：`syscon+0x48`、`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18 清 0 选 FPLL 分频即 1500MHz/12=125MHz、/125=12MHz；`RST_USB=11`、`RST_COMBO_PHY0=58` 为 Linux `reset-simple` **active-low**：写 0 断言、写 1 释放）；DWC2 FIFO/端点驱动与 NCM/RNDIS、DHCP、SSH 全部复用同一实现。
 
 ### 2.3 Duo 256M 烧录 / 启动步骤（官方推荐）
@@ -292,37 +295,35 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 
 原有 `ls`、`cat`、`echo`、`grep`、`wc`、`mkdir`、`rm`、`ln`、`kill` 等继续可用。
 
-### 4.2 Shell 体验改进（`user/sh.c`）
+### 4.2 Shell 体验（`user/sh.c`）
 
-- 提示符显示用户、主机与当前逻辑路径：`root@vela:/path# `（`cd` 后实时更新）
-- 内建命令（在 shell 进程内执行）：
-  - `cd [dir]`（无参数回 `/`；`cd -` 返回上一个目录并打印新路径）
-  - `pwd`、`exit`/`logout`、`clear`、`help`、`history`、`true`、`false`
-- 历史记录最近 16 条命令；支持 `!!` 重复上一条、`!N` 执行第 N 条历史（`!0`/越界提示 event not found）
-- 任意目录下查找命令：当前目录执行失败时自动回退到根目录 `/` 查找系统程序（例如 `cd` 进子目录后 `ls`、`top` 仍可用）
-- 更友好的错误提示：`sh: xxx: not found`、`cd: xxx: no such directory`
-- 交互行长度提升到 255 字符；`sh -c "..."` 支持内建命令（`sshd` exec 请求）
-- 用户侧 `printf` 重写：支持 `-`/`0`/`+`/`#` 标志、字段宽度、字符串/整数精度、`l`/`ll`/`z` 长度修饰以及 `d i u x X o p c s %`（`ps/top/free/df` 的列对齐依赖此实现）
-- 仍然没有的功能：方向键/Tab 补全（控制台与 SSH pty 目前是极简行规程）、环境变量/引号/括号扩展（沿用 xv6 shell 语法，支持 `;`、`|`、`&`、`<`、`>` 重定向）
+- 提示符显示用户、主机与当前逻辑路径：`root@vela:/path# `（`cd` 后实时更新），兼容旧测试的提示符格式。
+- **PTY 行编辑**：主 shell 在终端上通过 `ioctl(TCGETS/TCSETS)` 切换 raw 模式（关闭 canonical/ECHO/ISIG），实现 ANSI 光标重绘；支持 Left/Right、Home/End、Ctrl-A/E/B/F、Ctrl-U/K/W/L、Backspace/Delete、UTF-8 多字节删除、Ctrl-C 中断前台子进程、Tab 命令/路径补全、上下键历史，以及 `!!`、`!N` 历史展开。
+- **非 PTY 回退**：串口 console、管道与 `sh -c` 仍按行读取并保留约定提示符，不依赖 raw 终端。
+- **语法与展开**：单/双引号与反斜杠转义、`$VAR`/`${VAR}`/`$?`/`$$`/`~`、独立赋值、`;`、`&&`、`||`、`|`、`&`、子 shell `()`；重定向 `<`、`>`、`>>`、`2>`、`2>>`、`2>&1`，以及 `/dev/null`（major 2）。
+- **别名与内建**：`alias`/`unalias` 跨命令生效；内建 `cd [dir]`（无参数回 `/`，`cd -` 回上一个目录并打印路径）、`pwd`、`exit`/`logout`、`clear`、`help`、`history`、`true`、`false`、`echo`、`export`、`unset`、`env`、`set`、`alias`、`unalias`、`wait`；`sh -c "..."` 支持内建与语法。子进程退出码通过 `wait`/`$?` 与 SSH `exit-status` 正确传播。
+- 任意目录下查找命令：当前目录执行失败时自动回退到 `/` 查找系统程序；错误提示为 `sh: xxx: not found`、`cd: xxx: no such directory` 等。
+- 用户侧 `printf` 支持 `-`/`0`/`+`/`#`、字段宽度、字符串/整数精度、`l`/`ll`/`z` 长度修饰与 `d i u x X o p c s %`（`ps/top/free/df` 列对齐依赖此实现）。
 
 ---
 
 ## 5. SSH 服务说明
 
-- 实现：`user/sshlib.zig`（协议 + 加密 + 通道，平台无关）、`user/sshd.zig`（xv6 系统调用、shell 进程管理）、`tools/ssh_host_test.zig`（主机测试）
-- 算法：
+- 实现：`user/sshlib.zig`（通用 `Server(comptime Sys)` 协议库：传输/加密/认证/通道/rekey/SFTP/端口转发）、`user/sshd.zig`（Vela 系统调用后端、PTY/管道 shell 子进程与生命周期）、`user/scp.c`（legacy SCP 远程端 `scp -t`/`scp -f`）、`tools/ssh_host_test.zig` + `tools/host_sys.c`（主机原生协议测试服务）。
+- 算法与认证：
   - 密钥交换：`curve25519-sha256`、`curve25519-sha256@libssh.org`
   - 主机密钥：`ssh-ed25519`（固定种子 `HOST_KEY_SEED`，演示用）
-  - 加密：`aes128-ctr`
-  - MAC：`hmac-sha2-256`
-  - 压缩：`none`
-  - 认证：`password`，用户 `root`，默认密码 `milkv`（与官方 Milk-V 镜像一致）；密码与用户名使用常量时间比较，单连接失败 6 次后发送 `SSH_MSG_DISCONNECT` 并关闭连接
+  - 加密/MAC/压缩：`aes128-ctr`、`hmac-sha2-256`、`none`
+  - 认证：仅 `password`，用户 `root`，默认密码 `milkv`（与官方 Milk-V 镜像一致）；用户名/密码与 MAC 使用常量时间比较，单连接失败 6 次后发送 `SSH_MSG_DISCONNECT` 并关闭连接
 - 支持：
-  - `ssh root@host 'command'`（`exec`，通过 `sh -c` 执行）
-  - 交互式 `ssh root@host`（`pty-req` + `shell`，简单行编辑/回显；`exit` 或 Ctrl-D 退出）；pty 输出会像真实 tty 一样把裸 `\n` 转成 `\r\n`（ONLCR 效果），终端换行不再错位；非 pty `exec` 输出仍为 `\n`
-  - 通道窗口流控、顺序重连（每次连接 `reset()` 清除状态）
-- 强化：`sshd` 以 Zig `ReleaseSafe` 编译（保留数组/切片边界检查，并剥离调试符号）；密码与 MAC 校验使用常量时间比较；单连接最多 6 次认证失败后断开。
-- 限制：`sshd` 单连接串行（空闲会话会阻塞后续连接）；无 `scp/sftp`/端口转发/X11/agent；不支持 rekey；pty 仅支持可见 ASCII、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin；主机密钥固定公开。
+  - `ssh root@host 'command'`（`exec`，经 `sh -c` 执行）；非 pty 时 stdin/stdout 使用内核管道，`cat` 等大输入/输出不阻塞协议循环
+  - 交互式 `ssh root@host`（`pty-req` + `shell`）：内核 PTY master 由 `sshd` 非阻塞驱动（`FIONBIO` + `poll(POLLIN/POLLOUT)`），slave 交给 `sh`；shell raw 行编辑/补全/历史如上；PTY 输出做 `LF`→`CRLF`（ONLCR）转换，窗口变更 `window-change` 同步 `TIOCSWINSZ`
+  - 客户端发起 rekey（如 `ssh -o RekeyLimit=16K`）与服务端在 1 MiB 阈值触发的 rekey；rekey 期间到达的普通包缓冲（≤64 KiB）并在 NEWKEYS 后处理，序号跨 NEWKEYS 继续递增
+  - `sftp` 子系统（SFTP v3）：`pwd`/`ls`/`mkdir`/`cd`/`put`/`get`/`rename`/`rm`/`rmdir`/`quit` 等；现代 OpenSSH `scp` 默认走该路径并校验字节一致
+  - legacy `scp -O`：远程命令由内置 `/scp` 处理，支持普通文件与 `-r` 递归目录上传/下载（字节一致）；文件名归一为单路径分量，拒绝 `..`/绝对路径/嵌套过深
+  - TCP 端口转发：`ssh -L`（`direct-tcpip`，仅接受 IPv4 字面量或 `localhost` 目标）与 `ssh -R`（`tcpip-forward`/`cancel-tcpip-forward`，最多 4 个监听端口，向客户端发 `forwarded-tcpip` 通道）
+  - 通道窗口流控、`exit-status` 传播、EOF/CLOSE 清理；顺序重连（每次连接 `reset()` 清除状态）
+- 限制：`sshd` 单连接串行（空闲会话阻塞后续连接）；每个连接只支持一个 session 通道；主机密钥固定公开、密码默认公开、无硬件 RNG；无 X11/agent/chroot/多用户/权限隔离；端口转发绑定所有接口且无 ACL/来源限制；SFTP 路径统一归一化到根 `/` 且最长 127 字节，最多 12 个打开句柄，`setstat/fsetstat` 对无法表示的元数据返回成功但不生效，不支持符号链接/硬链接/扩展属性；legacy SCP 不支持 `-p` 时间戳语义与跨目录路径（仅接受单路径分量）；没有 SFTP 传输限速/配额。详见 [SECURITY.md](SECURITY.md)。
 - 修改默认密码：`user/sshd.zig` 的 `sshd_password`；修改主机密钥：`user/sshlib.zig` 的 `HOST_KEY_SEED`。
 
 ---
@@ -348,8 +349,10 @@ kernel/
     dwc2_rndis.zig        CV1800B/SG2002 DWC2 设备控制器 + CDC-NCM 或 RNDIS gadget
     disk.zig / ramdisk.zig 块设备分发（virtio / 可选 SDHCI p2 / 内嵌 ramdisk 回退）
     sdhci.zig             CV180x/CV181x SDHCI PIO 驱动（4-bit 单块传输，带超时与回退）
+  null_dev.zig           `/dev/null` 字符设备（major 2）
+  tty.zig                PTY/终端行规程、termios ioctl、非阻塞 master 写、poll
   net/
-    net.zig               ARP / IPv4 / ICMP / UDP / TCP 服务端 / socket / DHCP 接入
+    net.zig               ARP / IPv4 / ICMP / UDP / TCP 服务端+主动连接 / 回环 / socket / shutdown / DHCP 接入
     dhcp.zig              DHCP 服务器（DISCOVER/OFFER、REQUEST/ACK/NAK、INFORM；含单测）
     ncm.zig               CDC-NCM NTB16 组帧/解析（含单测）
     rndis.zig             RNDIS 控制消息与数据包编解码（含单测）
@@ -359,13 +362,17 @@ kernel/
   sys/                    系统调用（文件、进程、网络 socket/poll、meminfo/procinfo/fsinfo）
   lock/                   自旋锁、睡眠锁
 user/
-  sshd.zig / sshlib.zig   SSH 服务端与协议库
+  sshd.zig / sshlib.zig   SSH 服务端与通用协议库（rekey/SFTP/转发）
+  scp.c                  legacy SCP 远程端（scp -t/-f）
+  sh.c printf.c init.c ... 用户程序（sh 为 bash 风格行编辑/语法/别名/内建；init 创建 /dev/null）
   top.c ps.c free.c df.c uname.c uptime.c sleep.c clear.c touch.c cp.c whoami.c hostname.c
-  sh.c printf.c init.c ... xv6 用户程序（sh 支持 -c/exit/内建/历史/提示符；printf 带宽度格式）
+  vela_sys.zig / vela_alloc.zig  Vela 原生工具共享的 syscall ABI 与 sbrk 分配器
+  vela-top/              vela-top 原生移植（后端读取 meminfo/procinfo/fsinfo）
+  vela-ed/               vela-ed 原生移植（PTY 终端、rename 原子保存）
 tools/
   test-qemu.sh           QEMU 端到端 SSH/命令/Shell 测试
   make_persistent_sd.py  生成 768 MiB 持久 Vela FS 或替换整卡镜像的 p2（不改 MBR/p1）
-  ssh_host_test.zig      主机原生 SSH 协议测试服务
+  ssh_host_test.zig / host_sys.c  主机原生 SSH 协议测试服务（同一份 sshlib）
   mkimage_riscv.py       生成 RISC-V Image、U-Boot FIT `boot.sd`、U-Boot `boot.scr`
   duo256m.dtb            从官方 v2.0.1 boot.sd 提取的 Duo 256M 设备树（供 FIT/bootm）
   duo64-v1.dtb           从官方 V1.1.4 boot.sd 提取的 Duo 64M 设备树（V1 FIT 配置）
@@ -388,10 +395,16 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 | 23 | `bind(fd, port)` | 绑定本地 TCP 端口 |
 | 24 | `listen(fd, backlog)` | 进入监听状态（仅服务端） |
 | 25 | `accept(fd)` | 阻塞接受连接，返回新 fd |
-| 26 | `poll(fds, nfds, timeout_ticks)` | 精简 `poll`（`POLLIN`），超时单位为 10 ms tick，`-1` 永久 |
+| 26 | `poll(fds, nfds, timeout_ticks)` | 精简 `poll`（`POLLIN/POLLOUT/POLLHUP/POLLERR`，支持 socket/pipe/tty），超时单位为 10 ms tick，`-1` 永久 |
 | 27 | `meminfo(struct meminfo *)` | 物理页总数/空闲、uptime tick、在线 CPU 数、进程数 |
 | 28 | `procinfo(struct procinfo *buf, int max)` | 进程表快照，返回存活条目总数 |
 | 29 | `fsinfo(struct fsinfo *)` | 文件系统块/inode 总量与空闲统计 |
+| 30 | `pty(fds[2])` | 创建 PTY 对（master/slave fd） |
+| 31 | `ioctl(fd, request, arg)` | 精简 `TIOCGWINSZ/TIOCSWINSZ/TCGETS/TCSETS/TIOCGPGRP/TIOCSPGRP/FIONBIO`（FIONBIO 可作用于 pipe/tty master） |
+| 32 | `connect(fd, ipv4, port)` | TCP 主动连接（支持 `127/8` 回环到本机） |
+| 33 | `rename(old, new)` | 同目录内原子重命名（普通文件/目录语义） |
+| 34 | `lseek(fd, offset, whence)` | 文件随机读写偏移（`SEEK_SET/CUR/END`） |
+| 35 | `shutdown(fd, how)` | 仅 `SHUT_WR=1`，发送 TCP FIN 并保留读方向 |
 
 `read/write/close/dup/fork/exec` 对套接字、管道、文件同样适用；`sshd` 通过这些系统调用实现，不依赖 libc。
 
@@ -399,37 +412,27 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 ## 7. 验证情况
 
-在开发环境（Zig `0.17.0-dev.1099`、QEMU 8.2.2、OpenSBI generic `fw_dynamic.bin`、OpenSSH 9.6p1、Linux aarch64 主机）上运行过：
+以下均为 QEMU/主机侧验证，**不代表 Duo 实机已验证这些新功能**：
 
-- `tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过，覆盖 SSH exec / pty / 连续连接 / 常用命令 / shell 内建 / 错误密码拒绝（单连接 6 次失败触发 `SSH_MSG_DISCONNECT`）与失败后正常重连；pty 测试额外校验 `ls` 输出以 CRLF 结束
-- `PLATFORM=qemu-sbi tools/test-qemu.sh`、`PLATFORM=qemu-ramdisk tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过
-- xv6 `usertests`（ReleaseSafe，完整运行含慢速测试）：**ALL TESTS PASSED**
-- `zig test kernel/net/rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/dhcp.zig`、`user/sshlib.zig`：全部通过
-- `zig build ssh-host-test` + OpenSSH 客户端：通过（含错误密码限制与失败后重连）
-- `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：`zig-out/duo256/boot.sd` 为 186,240 字节（约 182 KiB FIT，内嵌 LZMA 内核 164,017 字节 ≈ 160.17 KiB）、`Image` 为 9,103,496 字节（约 8.68 MiB）；`dumpimage -l` 验证 FIT、默认配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`、`fdt-1` SHA-256 与 `tools/duo256m.dtb` 一致、`kernel-1` 为 LZMA；DTB `memory@80000000` 为 `0x80000000..0x8fe00000`、`fast_image` 为 `0x8fe00000/0x200000`。ELF `etext=0x8021b000`、`end=0x80aae888` 低于 `phy_stop=0x8fe00000`，初始可管理 62,289 页（约 243.32 MiB）；NCM（默认）与 RNDIS 构建通过（Duo 256M 尚未实机验证，254 MiB 扩展/SDHCI 待实机验证）
-- `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`：`zig-out/duo64/boot.sd` 为 205,844 字节（约 201 KiB FIT，内嵌 LZMA 内核 164,378 字节 ≈ 160.53 KiB，外加 V1/V2 两份官方 DTB）、`Image` 为 9,103,512 字节（约 8.68 MiB）；`dumpimage -l` 验证 FIT 含 `config-cv1800b_milkv_duo_sd`（默认）与 `config-cv1800b_milkv_duo_musl_riscv64_sd` 两个配置、`fdt-1/2` SHA-256 与 `tools/duo64-v1/v2.dtb` 一致、`kernel-1` 为 LZMA；ELF `etext=0x8021b000`、`end=0x80aae898` 低于 `phy_stop=0x83f40000`，初始可管理 13,457 页（约 52.57 MiB）；NCM（默认）与 RNDIS 构建通过
-- `zig test kernel/fs/sdprobe.zig`：4 个测试通过（4 MiB/768 MiB 超级块、非法 magic/布局/尺寸拒绝、分区 2 MBR+跨扇区超级块解析与损坏 MBR 拒绝、日志头 `n`/块号范围与根 inode 类型/链接/大小/首块校验）
-- 持久化镜像主机验证：`tools/make_persistent_sd.py --fs-out` 生成 768 MiB（786432 块、4096 inode、128 日志块、97 位图块、30 个文件）镜像并通过超级块校验；在官方 Duo 64M V1.1.4 基础镜像上生成补丁镜像，逐字节确认 MBR 与 p1（`fip.bin`/`boot.sd`）不变、p2 的超级块/日志头/根 inode 符合内核校验规则（SDHCI 真机读写尚未验证）
-- 完整 xv6 `usertests`（含慢速测试；Debug 与 ReleaseSafe 隔离构建的 qemu 内核 + fs.img）：**ALL TESTS PASSED**；更新后的 `writebig` 写入 600 块（跨双级间接两个叶块，`600-268=332 > 256`），校验内容并在 `unlink` 后用 `fsinfo` 确认空闲块完全回收，验证双级间接与 truncate 无泄漏；追加日志头/根 inode 校验后再次通过 ReleaseSafe `usertests -q` 与三种 QEMU 端到端测试
-- QEMU 中验证文件系统 v2（68B `dinode`/15 IPB、128 块日志、160 块缓存、串行化事务、双级间接）与 SD 回退路径不破坏原 RAM 盘启动；`tools/test-qemu.sh` 在 `qemu`、`qemu-sbi`、`qemu-ramdisk` 上均通过
-- **尚未实机验证**：SDHCI 持久化 p2 根文件系统（PIO 读写）、Duo 256M 254 MiB 内存扩展；需要按 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md) 与 [docs/DUO256.md](docs/DUO256.md) 在真实板卡上确认
-- `duo64`/`duo256` 共享同一网络、DHCP、NCM/RNDIS 与 SSH 实现，均含默认 NCM + DHCP 与可选 RNDIS
-- **Duo 64M 实机（2026-12-26）**：FIT 启动、LED 心跳、macOS CDC-NCM 枚举（`0525:a4a1`）、数据接口 alt 1、NCM 通知、DHCP 自动获取地址（`192.168.42.101`）、SSH 登录/命令执行通过
-- **Duo 256M 实机**：尚未验证（见 2.6、`docs/DUO256.md` 与 `docs/OFFICIAL_COMPLIANCE.md`）；共享代码与构建产物校验通过
-- 发布镜像与校验和见 [GitHub Releases](https://github.com/riscv-vela-os/vela/releases) 与 [docs/FLASHING.md](docs/FLASHING.md)
+- `tools/test-qemu.sh`（默认 Debug）覆盖 14 组端到端 SSH/scp/sftp 测试并连续两次完整通过：exec、交互 pty、连续连接、常用命令、错误密码拒绝与重连、shell 语法/变量/重定向/`/dev/null`、PTY 行编辑/补全/别名/退出码、现代 SFTP `scp` + `sftp` 批处理、legacy `scp -O` 文件/递归上传下载、客户端 RekeyLimit 与服务端 >1 MiB rekey、`ssh -L`/`ssh -R` 转发、`vela-top`/`vela-ed` 渲染与保存；`PLATFORM=qemu-sbi`、`PLATFORM=qemu-ramdisk`（Debug 与 ReleaseSafe）同样全套通过。
+- xv6 `usertests -q` 在 Debug 与 ReleaseSafe 构建均 **ALL TESTS PASSED**；新增并覆盖 `ptytest`、`renamelseektest`、`loopbacktest`（含 TCP 主动连接、回环与 `shutdown(SHUT_WR)` 半关闭），原有进程/VM/文件系统/管道测试（含 `bigargtest`、`pipe1`、`sbrkbugs` 等）全部通过。
+- `zig build ssh-host-test` 构建通过，主机原生服务用 OpenSSH 实测 exec 与 `scp`（SFTP）上传通过；`zig test kernel/net/rndis.zig`、`ncm.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig` 全部通过。
+- 原生工具：`user/vela-top`（约 101 KiB）与 `user/vela-ed`（约 145 KiB）均为 `ReleaseSafe`、stripped、soft-float RISC-V ELF，打包进 `fs.img`；QEMU 中验证 `vela-top --version/--help/--once --no-color` 与交互进入/退出（alt screen、`h` 帮助、`q` 退出），`vela-ed` 打开文件、插入文本、`:wq` 经 rename 保存且内容一致。
+- `tools/test-qemu.sh` 中的 1.45 MiB `cat sshd ×8` 服务端 rekey 传输在 6 秒内字节一致（3840 字节管道 + 64 帧收包队列修复后）；`ssh -L/-R` 通过真实 QEMU slirp hostfwd 与主机 echo 服务端验证。
+- 发布资产：`v1.0.0` GitHub Release 的镜像/`boot.sd`/`SHA256SUMS` 保持不变；上述 SSH rekey/转发/SFTP/SCP、新 shell、PTY/回环 TCP、`vela-top`/`vela-ed` 与内核修改均属于 `main` 开发分支，尚未生成新 Release 资产。
+- **尚未实机验证**：Duo 64M / Duo 256M 上的上述新功能实机路径（PTY shell/行编辑、rekey、SFTP/legacy SCP、端口转发、`vela-top`/`vela-ed`）；以及此前的 SDHCI 持久化 p2 根盘、Duo 256M 254 MiB 内存扩展。Duo 64M 仅验证过 v1.0.0 的 FIT 启动、LED 心跳、CDC-NCM/DHCP 与旧版 SSH 登录；Duo 256M 未实机验证。
 
 ---
 
 ## 8. 限制与安全
 
-- **仅演示用途**：固定 SSH 主机密钥、公开默认密码 `milkv`、无审计日志、无权限隔离强化、无 ASLR/栈保护。`sshd` 虽以 `ReleaseSafe` 编译并带边界检查、常量时间比较与 6 次认证失败断开，但不能替代可信网络边界；详见 [SECURITY.md](SECURITY.md)。
-- **无硬件 RNG**：SSH 临时 X25519 密钥由时间（`uptime`）、pid、计数器等经 SHA-256 混合得到，不是密码学安全熵源。
-- **单连接 sshd**：适用于个人调试，不适合多用户/生产。
-- **根文件系统默认位于 RAM**：默认配置重启后修改丢失；`ramdisk` 约 4 MiB BSS + 4 MiB rodata（内核 `Image` 约 9.1 MB，FIT 内 LZMA 内核约 160 KiB，`boot.sd` 约 201 KiB（Duo 64M）/ 181 KiB（Duo 256M））。可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像；SDHCI 实机读写尚未验证，且无加密/权限隔离/fsck，不要把它当作安全存储，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
-- **CPU 核数限制**：Duo 64M 的第二颗 C906L 运行 vendor FreeRTOS（`fast_image`），Duo 256M 的另一核是 ARM Cortex-A53（pin35 切换，无法运行 RV64 内核）；为不破坏厂商启动链与 RTOS 保留区，本系统在真实板卡上只使用主 C906（hart 0），QEMU M-mode 通过 `-smp 3` 支持多 hart 调度；CPU 使用率由每进程 10 ms tick 统计并由 `top`/`ps` 展示。可用内存：Duo 64M 初始约 52.57 MiB（13,457 页）、Duo 256M 初始约 243.32 MiB（62,289 页），QEMU 128 MiB。
-- **SDHCI/持久化尚未实机验证**：默认官方 ext4 p2 会被安全回退到 RAM 盘；SDHCI PIO 路径、Duo 256M 254 MiB 扩展及以上新功能仅完成构建与 QEMU/主机测试，首次在真机使用请保留原卡并参考 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
-- **网络子集**：无 DHCP 客户端、无路由、无 IP 分片/乱序重组、无 UDP socket API（UDP 仅用于内核 DHCP 服务器）；TCP 为服务端子集，无拥塞控制。
-- **QEMU slirp `hostfwd`**：极快速连续重连（毫秒级）可能短暂不复用转发端口，测试脚本用 0.5 s 间隔规避。
+- **仅演示用途**：固定 SSH 主机密钥、公开默认密码 `milkv`、无硬件 RNG、无审计日志、无 chroot/权限隔离、无 ASLR/栈保护。`sshd` 虽以 `ReleaseSafe` 编译并带边界检查、常量时间比较、6 次认证失败断开，rekey 也只更换会话密钥，不改变固定主机密钥与静态密码；端口转发监听所有接口且无 ACL，SFTP/SCP 以 root 读写整个根文件系统。不能替代可信网络边界，详见 [SECURITY.md](SECURITY.md)。
+- **单连接 sshd**：`sshd` 单进程串行处理连接，每个连接只支持一个 session 通道；空闲会话、长传输（如大文件 SFTP）会阻塞后续连接。SFTP 元数据修改仅返回成功不生效、无符号链接/配额/限速；legacy SCP 文件名限单路径分量且目录深度 ≤8；单连接同时打开的 SFTP 句柄最多 12 个。
+- **QEMU slirp `hostfwd`**：极快速连续重连（毫秒级）可能触发 slirp 端口回收延迟；`tools/test-qemu.sh` 在独立连接间保留 1 秒间隔，并用独立的 setsid 进程组清理后台 `ssh -L/-R`，真实 USB 网卡不经过 slirp。
+- **原生工具边界**：`vela-top` 仅基于 `meminfo/procinfo/fsinfo` 采样，CPU 占用由 10 ms tick 近似、多核显示为系统平均，不提供 loadavg、网络吞吐、磁盘 I/O 字节计数、GPU/温度等面板；`vela-ed` 为单文件终端编辑器（核心 Vim 风格模态编辑、语法高亮、撤销、Unicode、`:w`/`:q`/`:wq` 等，无需 libc），不提供完整 Vim 插件/外部命令/多窗口。二者为 3 页用户栈与软件浮点编译（内核不启用/保存用户 FPU），内存分配通过 `sbrk` 空闲链表；受 3 页栈限制，避免在栈上放大数组（已移到模块全局）。
+- **根文件系统默认位于 RAM**：默认重启后修改丢失（`ramdisk` 约 4 MiB BSS + 4 MiB rodata；`vela-top`/`vela-ed`/`scp` 内置使 `fs.img` 更满，但仍为 4 MiB 固定镜像）。可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像；SDHCI 实机读写尚未验证，且无加密/权限隔离/fsck，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
+- **CPU 核数限制**：Duo 64M 的第二颗 C906L 运行 vendor FreeRTOS（`fast_image`），Duo 256M 的另一核是 ARM Cortex-A53；本系统在真实板卡上只使用主 C906（hart 0），QEMU M-mode 通过 `-smp 3` 支持多 hart 调度；可用内存：Duo 64M 初始约 52.57 MiB、Duo 256M 初始约 243.32 MiB，QEMU 128 MiB。
+- **网络子集**：无 DHCP 客户端、无路由转发/NAT、无 IP 分片/乱序重组、无 UDP socket API（UDP 仅用于内核 DHCP 服务器）、无窗口缩放、无拥塞控制；TCP 校验和/长度异常包丢弃，无 SACK/时间戳等扩展；回环仅将 `127/8` 归一为本机地址，端口转发目标限制为 IPv4 字面量或 `localhost`。
 - **官方差异**：本系统不运行官方 Linux rootfs/内核，仅替换 `boot.sd` 并复用官方 FSBL/OpenSBI/U-Boot；详见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 
 ---

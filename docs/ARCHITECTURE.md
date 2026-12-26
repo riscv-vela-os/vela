@@ -8,11 +8,12 @@
 +--------------------------------------------------------------+
 | user space                                                    |
 |   init (C)  ----> sh (C)            sshd (Zig) + sshlib (Zig) |
-|                        |                  |                    |
-|                        | pipe/console     | socket fds + pipe  |
+|                    scp (C)           vela-top / vela-ed (Zig) |
+|                        | PTY/console/pipe | socket fds + PTY/pipe|
 +------------------------|------------------|--------------------+
 | system calls: read/write/close/fork/exec/... socket/bind/     |
-|               listen/accept/poll                              |
+|       listen/accept/poll/connect/shutdown, pty/ioctl,         |
+|       rename/lseek                                            |
 +--------------------------------------------------------------+
 | kernel                                                        |
 |   fs: log fs, inode, pipe, File (inode|pipe|device|socket)    |
@@ -61,7 +62,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 - 链接脚本把内核链接在 `0x80200000`，第一个 64 字节由 `kernel/asm/image_header.S` 占据（`.image_header` 段，`KEEP` 防止 `--gc-sections` 丢弃）；
 - 头部 `code0 = jal x0, +64`，`_entry` 位于 `0x80200040`；
 - `tools/mkimage_riscv.py image` 解析 ELF 的 PT_LOAD 段，把所有段（含 `.bss` 补零）拼成从 `0x80200000` 到最高 `paddr+p_memsz` 的连续镜像，并回填 `text_offset=0x200000`、`image_size`、version=2、`RISCV\0\0\0` 与 `RSC\x05`；
-- 结果 `zig-out/duo256/Image` 为 `9,103,496` 字节、`zig-out/duo64/Image` 为 `9,103,512` 字节（约 8.68 MiB；4 MiB 根文件系统 + 内核代码/数据/BSS + 文件系统缓存/日志扩展），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
+- 结果 `zig-out/duo256/Image` 为 `9,278,520` 字节、`zig-out/duo64/Image` 为 `9,282,624` 字节（约 8.85 MiB；4 MiB 根文件系统（含 `sshd`/`scp`/`vela-top`/`vela-ed`）、内核代码/数据/BSS、文件系统缓存/日志扩展与 64 帧收包队列），U-Boot 将其拷到 `0x80200000` 并从 `0x80200000` 开始执行，`code0` 跳过头部进入 `_entry`。
 - **官方启动流程 `boot.sd`（FIT）**：stock U-Boot 启动时从 FAT 分区加载 `boot.sd` 到 `uImage_addr=0x81400000` 并用 `bootm ${uImage_addr}#config-${FDT_NO}` 启动（vendor `cv180x-asic.h` 的 `sdboot`；`CONFIG_SYS_BOOTM_LEN=64 MiB`）。`tools/mkimage_riscv.py fit` 用纯 Python FDT 构造器生成 FIT，支持 `--compression lzma|gzip`（默认 **lzma**）与 `--config <name> <dtb>` 多个配置：
   - Duo 256M（V2 SDK）：配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，`fdt-1` 为 `tools/duo256m.dtb`（官方 v2.0.1 `boot.sd` 提取）。
   - Duo 64M：同时内嵌 V1 配置 `config-cv1800b_milkv_duo_sd`（默认，`fdt-1=tools/duo64-v1.dtb`，官方 V1.1.4 提取）与 V2 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`（`fdt-2=tools/duo64-v2.dtb`，官方 V2.0.1 提取），共用 `kernel-1`，使同一个 `boot.sd` 兼容两代 stock U-Boot。
@@ -74,7 +75,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 - `kernel/memlayout.zig`：QEMU UART/virtio/PLIC/CLINT；CV1800B/SG2002 UART0(0x04140000)、DWC2(0x04340000)、SDHCI(0x04310000)、top syscon(0x03000000, 0x4000 映射覆盖 PHY/时钟门控/复位控制器/pinmux/PLL)、PLIC(0x70000000)、CLINT(0x74000000)。
 - 内核直接映射：
   - `[kernel_base, etext)`：RX（代码/只读数据）；
-  - `[etext, phy_stop)`：RW。`phy_stop` 按平台取值：QEMU 为 `0x88000000`（128 MiB）；**Duo 64M 为 `0x83f40000`**（63.25 MiB；排除顶部 `0x83f40000..0x84000000` 的 C906L FreeRTOS `fast_image` 与低 512 KiB 的 OpenSBI 保留区），内核结束于 `0x80aae898`，初始空闲 13,457 页（约 52.57 MiB）；**Duo 256M 为 `0x8fe00000`**（官方 DTB `memory@80000000` 的 254 MiB 边界；顶部 `0x8fe00000..0x90000000` 的 2 MiB RTOS `fast_image` 不触碰；低区 512 KiB 为 OpenSBI/FSBL），内核结束于 `0x80aae888`，初始空闲 62,289 页（约 243.32 MiB）。官方 Duo256 DTB 的 `reserved-memory` `cvifb`/`ion` 节点是 Linux 驱动动态保留池描述（无固定 `reg`），本系统不运行这些驱动，不占用固定物理地址；
+  - `[etext, phy_stop)`：RW。`phy_stop` 按平台取值：QEMU 为 `0x88000000`（128 MiB）；**Duo 64M 为 `0x83f40000`**（63.25 MiB；排除顶部 `0x83f40000..0x84000000` 的 C906L FreeRTOS `fast_image` 与低 512 KiB 的 OpenSBI 保留区），内核结束于 `0x80ada440`，初始空闲 13,413 页（约 52.39 MiB；v1.0.0 为 0x80aae898 / 13,457 页）；**Duo 256M 为 `0x8fe00000`**（官方 DTB `memory@80000000` 的 254 MiB 边界；顶部 `0x8fe00000..0x90000000` 的 2 MiB RTOS `fast_image` 不触碰；低区 512 KiB 为 OpenSBI/FSBL），内核结束于 `0x80ad9438`，初始空闲 62,246 页（约 243.15 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 Duo256 DTB 的 `reserved-memory` `cvifb`/`ion` 节点是 Linux 驱动动态保留池描述（无固定 `reg`），本系统不运行这些驱动，不占用固定物理地址；
   - MMIO 设备页单独映射；
   - trampoline 页映射在最高虚拟地址，用户 trapframe 在其下方；每进程内核栈 4 页 + 1 页 guard（`kernel_stack_pages=4`），启动栈 16 KiB/CPU。
 - 每进程用户栈默认 3 页（`include/param.h USERSTACK=3`，`kernel/param.zig user_stack=3`）：Zig `ReleaseSafe` 编译的 `sshd` 在 Ed25519 签名栈帧下实测峰值约 8.5 KB（2 页 8 KB 会踩入 guard page）；4 页则会让 xv6 `usertests bigargtest` 失败（该测试依赖 31×400 字节参数放不进用户栈而 exec 失败）；3 页（12 KB）同时满足两者。
@@ -104,16 +105,18 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
   - `sdprobe.zig`：无内核依赖的 MBR/超级块/日志头/根 inode 校验（`zig test kernel/fs/sdprobe.zig` 可在主机运行）：校验 `0x55AA`、p2 存在/范围、magic、size、n_log==128、inode 块数、日志起始块、位图起始块、`n_blocks` 计数、`bitmap_blocks + 8 <= log_size` 的大文件释放日志安全约束；再读取日志头扇区校验 `n <= 127` 与每个日志块号在 `1..fs_blocks-1` 内，并读取 inode 1 校验根目录 type/nlink/size/首直接块合法；任何不匹配（含官方 ext4 p2）均返回 null 并回退；`journal.tryRecover()` 自身也再次检查日志头范围后才回放；
   - `ramdisk.zig`：`@embedFile("ramdisk")` 把 `fs.img` 嵌入 `.rodata`，`init()` 复制到可写 `.bss` 数组；读写块设备直接内存拷贝；重启丢失修改。`fsinfo()` 的 `flags` bit0 区分 `sd0` / `ramfs`。
   - 持久化镜像生成/烧录与安全边界见 [PERSISTENT_SD.md](PERSISTENT_SD.md)；默认发布镜像的 p2 仍是官方 ext4，不会被修改。
-- 文件抽象 `fs.File` 的类型扩展为 `none|pipe|inode|device|socket`；`read`/`write`/`close` 将 socket 请求转交 `net.socketRead/socketWrite/close`。`dup`/`fork` 通过 File 引用计数共享 socket。
-- 管道缓冲区从 512 字节增加到 4096 字节（一页），降低 SSH 通道与 shell 之间大量输出时阻塞概率。
+- 文件抽象 `fs.File` 的类型扩展为 `none|pipe|inode|device|socket|tty`；`read`/`write`/`close` 将 socket 请求转交 `net.socketRead/socketWrite/close`，PTY 请求转交 `tty.zig`。`dup`/`fork` 通过 File 引用计数共享 socket；`File.alloc()` 在复用槽位时完整重置所有字段（含 `nonblocking`），避免继承旧可读写标志或指针。
+- 管道缓冲区为单页内 **3840 字节**环（`pipe_size=3840`，编译期断言 `@sizeOf(Pipe)<=4096`；原 512 字节在 10 ms 轮询粒度下仅约 50 KiB/s）。`pipe` 支持 `FIONBIO` 非阻塞写（满时返回已写字节数/0）与 `poll(POLLOUT)`；读侧维持阻塞语义，闭合时唤醒读写双方。
+- `/dev/null` 由 `kernel/null_dev.zig` 注册为 major 2 字符设备（写丢弃、读返回 0），`user/init.c` 每次启动执行 `mkdir("dev"); mknod("dev/null", 2, 0)`，避免把 `/dev/null` 当作空指针特判。
+- PTY 由 `kernel/tty.zig` 提供（最多 4 对 master/slave），包含 canonical 行规程回退、termios `TCGETS/TCSETS/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/TIOCSPGRP`、Ctrl-C 信号、非阻塞 master 写（`FIONBIO` 按输入环实际空间接收字节）与 `poll(POLLIN/POLLOUT/HUP/ERR)`；`sysfile.zig` 提供 `pty`/`ioctl` 系统调用，`rename`/`lseek` 供工具与 SFTP/SCP 使用。
 
 ## 5. 网络栈（`kernel/net/net.zig`）
 
 ### 5.1 接口与并发
 
 - 单一全局自旋锁 `lock` 保护 ARP 缓存、socket 表、TCP 状态和收发缓冲。`net.poll()` 在定时器中断上下文获取该锁；socket 系统调用在进程上下文获取它，并通过 `Process.sleep(chan, &lock)` 阻塞等待。
-- 最大 12 个 socket 控制块（`Socket`），每个含 8 KiB 接收/发送环形缓冲、TCP 序号/窗口/定时器状态。监听 socket 另有最多 4 个已完成连接队列（`accept_q`）。
-- 网卡收包先在 `rx_queue[4]` 缓存，再由 `net.poll()` 处理，避免在驱动 poll 内重入发送。发包通过 `nic.tx` 同步提交；驱动无队列空间时丢包，由 TCP 重传。
+- 最大 12 个 socket 控制块（`Socket`），每个含 8 KiB 接收/发送环形缓冲、TCP 序号/窗口/定时器状态。监听 socket 另有最多 4 个已完成连接队列（`accept_q`）。socket 带 `owned` 所有权标记：连接被对端终止时若 File 仍持有引用，则保留在 `.closed` 状态等待 `close` 回收，避免悬空指针或槽位被复用。
+- 网卡收包先在 `rx_queue[64]` 缓存，再由 `net.poll()` 处理，避免在驱动 poll 内重入发送；此前 4 槽队列在批量传输/ACK 突发时会丢帧，导致握手/关闭延迟。发包通过 `nic.tx` 同步提交；驱动无队列空间时丢包，由 TCP 重传。
 
 ### 5.2 分层
 
@@ -121,15 +124,15 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 - **ARP**：8 项缓存，60 s TTL；未解析/过期时缓存 1 个待发帧并广播 ARP 请求；从任意子网内 IPv4/ARP 帧学习源 MAC；收到对本机 IP 的 ARP 请求时回应。
 - **IPv4**：校验头校验和；接受目的地址为本机、受限广播 `255.255.255.255` 与子网广播（用于 DHCP）的包；不分片；协议 1(ICMP)、6(TCP) 与 17(UDP)。
 - **ICMP**：回应 echo request（便于 `ping` 检查 NCM/RNDIS 网络连通性）。
-- **TCP**（服务端子集）：
-  - 状态：`closed/bound/listen/syn_rcvd/established/fin_wait_1/fin_wait_2/closing/close_wait/last_ack/time_wait`；
-  - 三次握手：SYN 到监听端口时分配子 socket（`syn_rcvd`，ISN 由 tick 计数器生成），回复带 MSS=1400 选项的 SYN-ACK；收到第三段 ACK 后进入 `established` 并挂到监听者的 `accept_q` 唤醒 `accept`；
+- **TCP**（服务端与主动连接）：
+  - 状态：`closed/bound/listen/syn_sent/syn_rcvd/established/fin_wait_1/fin_wait_2/closing/close_wait/last_ack/time_wait`；
+  - 三次握手：SYN 到监听端口时分配子 socket（`syn_rcvd`，ISN 由 tick 计数器生成），回复带 MSS=1400 选项的 SYN-ACK；收到第三段 ACK 后进入 `established` 并挂到监听者的 `accept_q` 唤醒 `accept`。`connect()` 主动打开使用临时端口 `49152..65535`、发送 SYN 并等待 SYN-ACK/RST/超时，`connect` 返回后 socket 可读写；`127.0.0.0/8` 归一化为本机接口地址并通过回环队列投递（`loopback_queue`）；
   - 收：只接受按序数据，写入 8 KiB 环形缓冲；乱序/重复段裁剪后丢弃并立即回 ACK 促使对端重传；收到 FIN 时按状态机转入 `close_wait`/`closing`/`time_wait` 并唤醒读者；
-  - 发：应用 `write` 拷贝到 8 KiB 发送环；`tcpSendDataLocked` 按对端窗口/MSS 分段发送（PSH|ACK）；收到 ACK 时推进 `snd_una` 并释放已确认缓冲；`fin_pending` 时在数据全部发出后发送 FIN；
+  - 发：应用 `write` 拷贝到 8 KiB 发送环；`tcpSendDataLocked` 按对端窗口/MSS 分段发送（PSH|ACK）；收到 ACK 时推进 `snd_una` 并释放已确认缓冲；`fin_pending` 时在数据全部发出后发送 FIN；`shutdown(SHUT_WR)` 只置 `fin_pending` 发送半关闭 FIN，读方向继续直到对端 EOF；
   - 定时器：初始 RTO 200 ms，指数退避至 2 s，最多 8 次重传（仅重传 `snd_una` 起的一个 MSS 段，或重传 FIN/SYN-ACK）；`time_wait` 2 s 后回收，`fin_wait_2` 60 s 超时回收；
-  - 新 SYN 到达与旧连接四元组相同时（对端快速复用端口，旧连接处于 `fin_wait/closing/time_wait` 等非 `syn_rcvd` 状态）：回收旧 socket，交给监听者处理；
+  - 新 SYN 到达与旧连接四元组相同时（对端快速复用端口，旧连接处于 `fin_wait/closing/time_wait` 等非 `syn_rcvd` 状态）：回收旧 socket，交给监听者处理；主动回环连接也在同一路径闭环；
   - 未知端口回 RST；校验和错误/长度非法包直接丢弃。
-- **socket 系统调用**：`socket/bind/listen/accept/poll` 见 README 表格。`poll` 采用 10 ms 粒度的轮询循环（通过 `sleepTicks(1)` 让出 CPU），检查 socket 可读/对端关闭或管道可读；因此 `sshd` 可以同时等待网络连接和 shell 输出管道而不需额外唤醒机制。
+- **socket 系统调用**：`socket/bind/listen/accept/poll/connect/shutdown` 见 README 表格。`poll` 采用 10 ms 粒度的轮询循环（通过 `sleepTicks(1)` 让出 CPU），按事件掩码检查 socket 可读/对端关闭/可写、管道可读/可写、PTY master/slave 可读/可写及设备；返回 `POLLIN/POLLOUT/POLLHUP/POLLERR`。`sshd` 因此可同时等待主连接、shell 输出与 stdio 可写事件而不阻塞协议循环；每次 poll 前 `sshd` 仅把内核实际接收的字节计入 SSH 窗口，避免慢 reader 造成死锁或窗口泄漏。
 
 - **UDP / DHCP 服务端**：
   - IPv4 输入接受本机单播、受限广播 `255.255.255.255` 与子网广播；协议 17 交 `udpInput`，校验 IPv4 UDP 校验和（字段为 0 时按 RFC 768 跳过），解析长度后把目的端口 67 的负载交给 `dhcp.handle`，用 `sendUdp` 以源端口 67、目的端口 68、目的地址 `255.255.255.255` 广播回复。
@@ -140,8 +143,8 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 
 - 无 UDP socket API（UDP 仅用于内核 DHCP 服务器）、无 IP 分片、无乱序重组、无窗口缩放、无拥塞控制、无 TIME_WAIT 完整 2MSL（仅 2 s）；
 - 接收窗口固定为缓冲剩余空间（≤8192），处理纯 ACK 窗口更新；
-- `connect()` 未实现（仅服务端）；
-- 在 QEMU slirp hostfwd 下，上一连接刚结束时立即发起新连接（<0.5 s）可能遇到 slirp 自身转发延迟；测试脚本留有 0.5 s 间隔。
+- socket 表仅 12 项，端口转发/长连接并发受限；`poll` 以 10 ms tick 粒度轮询，无事件回调唤醒（管道已扩到 3840 字节以维持吞吐）；
+- 在 QEMU slirp hostfwd 下，极快速连续重连可能遇到 slirp 自身转发延迟；`tools/test-qemu.sh` 在独立连接间保留 1 s 间隔；后台 `ssh -L/-R` 直接以 `setsid -w timeout` 启动并按真实进程 PID 终止，避免 wrapper 子 shell 残留会话阻塞后续连接。
 
 ## 6. 网卡驱动
 
@@ -185,35 +188,49 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 
 ## 7. SSH 服务
 
-### 7.1 层次
+### 7.1 层次与协议
 
-- `user/sshlib.zig`：`Server(comptime Sys)` 泛型，完成版本交换、KEXINIT、`curve25519-sha256` ECDH、Ed25519 主机签名、NEWKEYS、AES-128-CTR + HMAC-SHA2-256 记录层、密码认证、会话通道、pty 行规程和 shell 子进程数据泵。I/O、轮询、随机种子、shell 派生由 `Sys` 注入：
-  - `user/sshd.zig` 的 `Xv6Sys`：xv6 系统调用（raw `ecall`）与 `pipe/fork/exec/read/write/poll`；
-  - `tools/ssh_host_test.zig` 的 `HostSys`：libc socket/fork/exec/poll，用于在主机上用 OpenSSH 验证同一份协议代码。
+- `user/sshlib.zig`：`Server(comptime Sys)` 通用实现，覆盖版本交换、KEXINIT、`curve25519-sha256` ECDH、Ed25519 主机签名、NEWKEYS/rekey、AES-128-CTR + HMAC-SHA2-256 记录层、密码认证、会话通道、PTY/管道 shell 数据泵、SFTP v3、legacy SCP 通道、TCP 转发与 `cancel-tcpip-forward`。I/O、轮询、随机种子、文件/网络/shell 派生由 `Sys` 注入：
+  - `user/sshd.zig` 的 `Xv6Sys`：raw `ecall` 系统调用（含 `socket/bind/listen/accept/poll/connect/ioctl/pty/rename/lseek/shutdown`）与 `pipe/fork/exec/read/write`；`spawnShell` 在 pty 模式下创建内核 PTY（master 设 `FIONBIO`+`TIOCSWINSZ`，slave 绑到子进程 0/1/2），非 pty `exec` 使用输入/输出管道（shell 输入写端设 `FIONBIO`）；
+  - `tools/ssh_host_test.zig` 的 `HostSys` + `tools/host_sys.c`：libc/POSIX socket/fork/exec/poll 与文件系统，复用同一 `sshlib.zig` 做主机快速验证。
 - 协议细节：
-  - 交换哈希 `H = SHA256(string(V_C)||string(V_S)||string(I_C)||string(I_S)||string(K_S)||string(Q_C)||string(Q_S)||mpint(K))`，其中 X25519 共享密钥按大端无符号整数编码为 SSH mpint（必要时前导 0）；
-  - 密钥派生 `KDF(letter) = SHA256(mpint(K)||H||letter||session_id)`，A/B 为方向 IV，C/D 为 AES-128 密钥，E/F 为 HMAC-SHA-256 密钥；
-  - 记录层：`packet_length(4)||padding_len(1)||payload||padding`，padding 至少 4 字节并补齐到 8（未加密）/16（AES-CTR）字节；加密阶段 MAC = HMAC-SHA256(mac_key, seq_be32 || 明文包)，先加密明文包再附 MAC；序列号在 NEWKEYS 后继续递增（不实现 strict-kex/rekey）；
-  - 认证：仅 `root` + `password`（默认 `milkv`，与官方 Milk-V 镜像一致），用户名/密码与 MAC 校验使用常量时间比较，单连接认证失败 6 次后发送 `SSH_MSG_DISCONNECT` 并断开，`none`/`publickey` 等返回失败并列出 `password`；
-  - 会话：`pty-req`（记录 pty 标志并回成功）、`env`、`shell`、`exec`、`window-change`；`CHANNEL_OPEN session` 确认窗口 256 KiB、最大包 16384；客户端数据通过 `ptyInput` 行规程（可打印 ASCII 回显、回车/换行发送整行、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin）或直接写入 shell stdin 管道；shell stdout 读取后，在 pty 模式下先做裸 `LF`→`CRLF` 转换（保留已有 CRLF 与跨块 CR/LF 配对，等价 tty ONLCR），再按对端窗口/最大包切分为 `CHANNEL_DATA`（非 pty exec 模式不做转换）；shell 退出（管道 EOF）后依次发送 `CHANNEL_EOF`、`exit-status` 请求（状态 0）和 `CHANNEL_CLOSE`。
-- xv6 侧进程模型：`init` 派生 `sshd` 和 `sh`；`sshd` 主循环 `accept` 后**单进程顺序**运行 `server.run`，返回后 `close(conn)` 并 `wait(0)` 回收 shell 子进程，再回到 `accept`；每次 `run` 开头调用 `reset()` 清除所有连接级状态，支持连续多次连接。`sshd` 以 `ReleaseSafe` 编译（保留运行时边界检查，约 145 KB，BSS 约 67 KB），复用同一 `server` BSS 对象；Ed25519 签名期间栈峰值约 8.5 KB，需 3 页用户栈。
-- 安全边界：已启用常量时间密码/MAC 比较与每连接认证失败 6 次断开，但仍是固定演示主机密钥、固定公开密码、无密码学安全熵源、无 rekey/审计；见 `SECURITY.md`。
+  - 交换哈希 `H = SHA256(string(V_C)||string(V_S)||string(I_C)||string(I_S)||string(K_S)||string(Q_C)||string(Q_S)||mpint(K))`；X25519 共享密钥按大端无符号整数编码为 SSH mpint（必要时前导 0）；`KDF(letter) = SHA256(mpint(K)||H||letter||session_id)`，A/B 为 IV，C/D 为 AES-128 密钥，E/F 为 HMAC-SHA-256 密钥；
+  - 记录层：`packet_length(4)||padding_len(1)||payload||padding`，padding ≥4 并补齐到 8（未加密）/16（AES-CTR）字节；加密阶段 MAC = HMAC-SHA256(mac_key, seq_be32 || 明文包)，先加密明文包再附 MAC；序列号跨 NEWKEYS 继续递增。支持客户端发起 rekey 与服务端 `bytes_since_kex >= 1 MiB` 触发 rekey；rekey 期间非 KEX 包写入 64 KiB `defer_buf` 并在 NEWKEYS 后按序 drain（超限拒绝），不实现 strict-kex 扩展；
+  - 认证：仅 `root` + `password`（默认 `milkv`），用户名/密码与 MAC 校验使用常量时间比较；单连接失败 6 次后发送 `SSH_MSG_DISCONNECT`（reason 14）并断开，`none`/`publickey` 返回失败并列出 `password`；
+  - 会话：`pty-req`（`cols/rows` 为 0 时回退 80x24，钳制 1..500/1..200）、`window-change` 同步 `TIOCSWINSZ`、`env`、`shell`、`exec`、`subsystem sftp`。session 通道初始窗口 256 KiB、最大包 16384；`sshd` 维护 8 KiB shell 输出缓冲与 64 KiB shell 输入缓冲。shell stdin 仅在 `sh` 实际读取/PTY 输入环接受后写回 `CHANNEL_WINDOW_ADJUST`；PTY master 非阻塞写避免慢程序阻塞协议循环。PTY 输出在前台 `LF`→`CRLF`（等价 ONLCR）转换（保留已有 CRLF 并跨块处理 CR/LF 配对），非 pty 不做转换；shell 退出时回收 `wait` 状态并通过 `exit-status` 发送真实退出码，随后 EOF + CLOSE；
+  - SFTP v3：单 session 共享 64 KiB 输入/输出缓冲与 12 个句柄槽；支持 INIT/VERSION、REALPATH/STAT/LSTAT/FSTAT、OPENDIR/READDIR、OPEN/READ/WRITE/CLOSE、MKDIR/RMDIR/REMOVE/RENAME；路径拒绝 NUL，按 `/` 归一化并限制 127 字节；`setstat/fsetstat` 校验并接受为 no-op（元数据无法表示），符号链接/扩展等返回 `SSH_FX_OP_UNSUPPORTED`；READ 遇到文件尾返回 `SSH_FX_EOF`；客户端 CHANNEL_EOF 后发 EOF/exit-status(0)/CLOSE；
+  - legacy SCP：`scp -O` 由 `sh -c scp -t/-f ...` 执行内置 `/scp`（C 程序），支持 `C/D/E/T` 线协议、文件与 `-r` 递归、上传/下载；单路径分量与深度限制防止目录穿越/栈耗尽，目标/源路径由 VFS 规则约束；
+  - TCP 转发：`direct-tcpip`（`ssh -L`）只接受 IPv4 字面量或 `localhost`，经 `Sys.tcpConnect` 连接目标；`tcpip-forward`（`ssh -R`）最多 4 个监听端口，调用内核 `bind/listen` 并在事件循环 poll accept，随后向客户端发 `forwarded-tcpip` 通道；`cancel-tcpip-forward` 关闭监听；转发通道数据/EOF/CLOSE 与内核 `shutdown(SHUT_WR)` 对应。
+- Vela 侧进程模型：`init` 派生 `sshd` 与 `sh`；`sshd` 主循环 `accept` 后**单进程顺序**执行 `server.run`，返回后 `close(conn)` 并 `wait(0)` 回收子进程，再回到 `accept`。每次连接 `reset()` 清除所有连接级状态。`sshd`/`sshlib` 以 `ReleaseSafe` 编译并 strip（约 177 KiB）；Ed25519 签名栈峰值约 8.5 KiB，需 3 页用户栈（`USERSTACK=3`）。
+- 安全边界：已启用常量时间密码/MAC 比较、每连接 6 次认证失败断开、协议字段边界检查与 rekey；但仍是固定演示主机密钥、固定公开密码、无密码学安全熵源、无审计/权限隔离，转发与文件传输能力仅适用于可信直连网络；见 `SECURITY.md`。
+
+### 7.2 原生工具
+
+- `user/vela-top/`：vendored 自 `riscv-vela-os/vela-top` 的 UI/模型/布局/图形模块 + Vela 后端（`meminfo`/`procinfo`/`fsinfo` 采样、PTY raw 模式与 `poll` 输入）；支持 `--once`、`--no-color`、`--delay <ms>`、`--iterations <n>`、`--help`、`--version` 及 `q`/`p`/`r`/`+`/`-`/`h`/`Ctrl-L` 按键；无 loadavg/网络/磁盘吞吐计数，CPU 按进程 tick 增量估算（多核为系统平均），不提供不存在的指标。
+- `user/vela-ed/`：vendored 自 `riscv-vela-os/vela-ed` 的核心编辑器/缓冲/撤销/语法/渲染/Unicode 模块 + Vela 文件层（加载、`:w` 经临时文件/rename 原子保存）与 PTY raw 终端层；支持 `-R/--readonly`、`--help`、`--version` 与 Vim 风格核心命令；受 3 页栈限制，渲染器 token/match 临时缓冲移到模块全局。
+- 二者由 `build.zig` 的 `vela_soft` 目标（从 baseline 去掉 F/D 指令集扩展）`ReleaseSafe`、stripped、链接 `user/user.ld` 编译并放入 `fs.img`；`user/vela_sys.zig`/`user/vela_alloc.zig`（各目录有副本）提供 syscall ABI 与 sbrk 空闲链表分配器。`vela-top` 约 101 KiB、`vela-ed` 约 145 KiB。
 
 ## 8. 构建系统与产物追踪
 
 `build.zig` 全部用一个 Zig 构建图完成：
 
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
-- 用户程序：C 程序（xv6）逐个编译并链接到 `zig-out/user/_<name>`；`sshd` 单独用 `ReleaseSafe` 编译 Zig 模块（启用安全检查并 strip 调试符号）并链接 `user/user.ld`。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
-- 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像。
+- 用户程序：C 程序（xv6 与新增 `scp.c`）逐个编译并链接到 `zig-out/user/_<name>`；`sshd`、`vela-top`、`vela-ed` 用 Zig `ReleaseSafe` 编译并 strip 调试符号后链接 `user/user.ld`（后两者用 `vela_soft` 软件浮点目标）。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
+- 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像；`kernel/null_dev.zig` 与 `tty.zig` 随内核编译。
 - `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`fit Image boot.sd <description> --compression lzma --config <config-name> <dtb> [--config ...]` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`；Duo 64M 带 V1/V2 两个配置，Duo 256M 单配置；LZMA 是 V1 stock U-Boot 兼容必需，因 V1 禁用 GZIP）；`bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本（仅支持 legacy script 的 U-Boot；Duo 64M V1 禁用 booti/legacy/source）；全部安装到 `zig-out/duo64/` 或 `zig-out/duo256/`。
-- `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块。
+- `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块 + `tools/host_sys.c`（libc/POSIX 适配）。
 
 ## 9. 测试策略
 
-1. `zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig`：RNDIS 控制消息、OID 查询/设置、帧封装/解封装；NCM NTB16 封装/解析（含 Linux 主机风格的 NDP 后置/多 datagram 布局）；DHCP DISCOVER→OFFER→REQUEST→ACK。
-2. `zig build ssh-host-test` + 系统 `ssh`：在主机上验证 KEX、签名、加密、认证、exec/pty/窗口/关闭逻辑。
-3. `tools/test-qemu.sh`：真实 OpenSSH 客户端对 QEMU 中 xv6 的端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug 与 ReleaseSafe），覆盖 exec、pty、连续连接、`ps/free/df/uname/uptime/top`、shell 内建与 cwd 提示符，以及错误密码拒绝（6 次失败断开）与失败后重连。
-4. 文件系统/持久化测试：`zig test kernel/fs/sdprobe.zig`（4 个测试：MBR/超级块/日志头/根 inode 校验）；QEMU `usertests` 完整回归（Debug/ReleaseSafe，含 `writebig` 600 块跨双级间接两个叶块、unlink 后 `fsinfo` 空闲块检查无泄漏）；`tools/make_persistent_sd.py` 生成 768 MiB 镜像与 MBR/p1 不变的补丁测试。SDHCI 真机读写与 Duo 256M 254 MiB 内存扩展见 [PERSISTENT_SD.md](PERSISTENT_SD.md) 与 [DUO256.md](DUO256.md) 的待验证清单。
-4. xv6 `usertests`：回归进程/内存/文件系统/管道语义；`USERSTACK=3` 是为同时满足 `bigargtest` 与 `ReleaseSafe` 编译的 `sshd`。
-5. Duo 硬件：按 `docs/DUO64.md`（CV1800B / 64 MiB / 双 FIT 配置）与 `docs/DUO256.md`（SG2002）的清单验证；`duo-image` 的 FIT 结构、配置名与解包内容可用 U-Boot `dumpimage -l`/`-T flat_dt` 校验。
+1. `zig build ssh-host-test` + 系统 OpenSSH：主机原生服务复用 `sshlib.zig`/`Xv6Sys` 等价实现，实测 exec 与 SFTP `scp` 上传；QEMU 全套测试覆盖其余协议路径。
+2. `tools/test-qemu.sh`：真实 OpenSSH/scp/sftp 客户端对 QEMU 的 14 组端到端测试（`qemu`、`qemu-sbi`、`qemu-ramdisk`，Debug/ReleaseSafe），覆盖：
+   - exec/pty/连续连接/常用命令/错误密码拒绝与失败后重连；
+   - shell 语法、变量、重定向、`/dev/null`、PTY 行编辑/Tab 补全/别名/退出码；
+   - 现代 SFTP `scp` 与 `sftp` 批处理、legacy `scp -O` 文件与递归目录字节一致；
+   - 客户端 `RekeyLimit=16K` 与服务端 >1 MiB rekey（校验大文件字节一致与 `rekey complete` 日志）；
+   - `ssh -L`/`ssh -R`（主机 echo server + QEMU hostfwd，后台 ssh 以独立 `setsid` 进程组启动并按 PID 清理）；
+   - `vela-top`/`vela-ed` 版本/帮助/渲染/交互退出与 `:wq` 保存。
+3. xv6 `usertests -q`（Debug/ReleaseSafe）：完整进程/VM/文件系统/管道回归，并含 `ptytest`、`renamelseektest`、`loopbacktest`（主动 connect、回环数据、`shutdown(SHUT_WR)` 半关闭）；`USERSTACK=3` 同时满足 `bigargtest` 与 `sshd` 栈峰值。
+4. 单元测试：`zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig` / `kernel/fs/sdprobe.zig`（RNDIS/NCM/DHCP/SD 探测）。
+5. 文件系统/持久化：`tools/make_persistent_sd.py` 生成 768 MiB 镜像与 MBR/p1 不变补丁测试；SDHCI 真机读写与 Duo 256M 254 MiB 内存扩展仍待实机（见 `PERSISTENT_SD.md`、`DUO256.md`）。
+6. 硬件：按 `docs/DUO64.md`、`docs/DUO256.md` 清单验证；`duo-image` 的 FIT 结构/配置名/DTB 哈希/LZMA 内容用 `dumpimage`/解包校验。上述新 SSH/shell/工具功能在实机上均未验证。

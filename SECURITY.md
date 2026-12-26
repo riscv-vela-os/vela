@@ -21,23 +21,32 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
   不持久化、不随机生成；任何人都可以冒充服务器或解密录制的会话。没有主机密钥变更/校验机制。
 - **弱熵源**：没有硬件 RNG。SSH 临时 X25519 密钥种子由 `uptime`、pid、栈帧地址、计数器与固定盐
   经 SHA-256 混合，不能抵御对启动时刻有精确观测的攻击者；不提供前向保密保证。
-- **SSH 子集**：仅支持 `curve25519-sha256`、`ssh-ed25519`、`aes128-ctr`、`hmac-sha2-256`、密码认证；
-  不支持 rekey、`scp/sftp`、端口转发、X11、agent、多用户、chroot 或权限隔离。shell 以 root 身份
-  运行，可读写整个根文件系统（默认在 RAM；若启用可选持久化 SD 根盘则包括 p2 上的全部文件）。
-- **资源与拒绝服务**：`sshd` 单进程串行处理连接，空闲或恶意会话会阻塞后续连接；无连接数/时长限制、
-  无审计日志、无速率限制器（仅单连接认证失败 6 次后断开）。内核网络栈为精简实现，未经完整模糊测试，
-  不要将 TCP 22 或 USB 网卡桥接到不可信网络。
+- **SSH 子集与权限**：支持 `curve25519-sha256`、`ssh-ed25519`、`aes128-ctr`、`hmac-sha2-256`、
+  密码认证、客户端/服务端触发 rekey（服务端阈值 1 MiB）、`exec`/PTY `shell`、SFTP v3 子系统、
+  legacy SCP（内置 `/scp`）与 TCP 端口转发（`-L`/`-R`）。不支持 X11、agent、chroot、多用户或权限隔离；
+  shell、SFTP 与 SCP 均以 root 身份运行，可读写整个根文件系统（默认在 RAM；若启用可选持久化 SD 根盘
+  则包括 p2 上的全部文件）。Rekey 只轮换会话密钥，不改变固定公开的主机密钥和静态密码。
+- **端口转发与文件传输边界**：`ssh -L` 可让客户端经板端连接任意 IPv4 地址/端口（目标仅校验为 IPv4
+  字面量或 `localhost`）；`ssh -R` 会在板端监听请求的 TCP 端口（最多 4 个，绑定所有接口，无来源 ACL、
+  无端口白名单）。SFTP/SCP 路径以根 `/` 归一化且限制在 Vela 路径长度/句柄数内，但没有 chroot/配额/
+  速率限制；SFTP 的 `setstat/fsetstat` 元数据修改是 no-op，不支持符号链接/硬链接/扩展属性。共享或
+  不可信网络中的客户端可利用上述能力访问板端及相邻网络，必须仅允许可信客户端连接 SSH。
+- **资源与拒绝服务**：`sshd` 单进程串行处理连接，每个连接只支持一个 session 通道；空闲会话或大文件
+  传输会阻塞后续连接。无连接数/时长限制、无审计日志、无速率限制器（仅单连接认证失败 6 次后断开）；
+  SFTP 单连接最多 12 个打开句柄、64 KiB 输入/响应缓冲，legacy SCP 限制单路径分量与目录深度。内核
+  网络栈为精简实现，socket 表仅 12 项、收包队列 64 帧，未经完整模糊测试；不要将 TCP 22/转发端口或
+  USB 网卡桥接到不可信网络。
 - **内存安全**：内核在 `ReleaseSafe` 下保留 Zig 边界检查，`sshd` 以 `ReleaseSafe` 编译并剥离调试
   符号；但 C 用户程序、内核中 C 风格共享代码与协议实现并非形式化验证，且没有 ASLR、栈保护
   （freestanding xv6 用户程序无 libc stack canary）或 W^X 强化。
 - **USB/DHCP**：板端在 `192.168.42.1/24` 上运行 DHCP 服务器且不提供路由/DNS；同一 USB 链路上的
   主机都在同一二层广播域内，请仅连接可信主机。
-- **硬件验证**：截至 v1.0.0，Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、DWC2/CDC-NCM
-  枚举（macOS）、DHCP 与 SSH 登录；**Milk-V Duo 256M（SG2002）尚未在实机上验证**，且串口、Linux/Windows
-  主机、RNDIS 模式未在本次实机验证中覆盖。`main` 新增的 **SDHCI 持久化 p2 根文件系统**（PIO 读写）、
-  **Duo 256M 254 MiB 内存扩展**、文件系统 v2（68B dinode/双级间接/128 块日志）与写事务串行化同样**尚未在真机验证**
-  （文件系统 v2 已在 QEMU 回归）。共享代码中仍可能存在未发现的缺陷，尤其是在未覆盖的硬件与主机组合上。
-  不要将本系统用于依赖安全隔离或高可用性的场景。
+- **硬件验证**：截至 v1.0.0，Milk-V Duo 64M（CV1800B）仅实机验证过 FIT 启动、蓝灯心跳、DWC2/CDC-NCM
+  枚举（macOS）、DHCP 与旧版 SSH 登录；**Milk-V Duo 256M（SG2002）尚未在实机上验证**，且串口、Linux/Windows
+  主机、RNDIS 模式未在实机验证中覆盖。`main` 新增的 **PTY/新 shell/行编辑**、**SSH rekey/SFTP/legacy SCP/端口转发**、
+  **`vela-top`/`vela-ed` 原生工具**、**SDHCI 持久化 p2 根文件系统**（PIO 读写）、**Duo 256M 254 MiB 内存扩展**、
+  文件系统 v2（68B dinode/双级间接/128 块日志）与写事务串行化均**尚未在真机验证**（已在 QEMU/主机测试回归）。
+  共享代码中仍可能存在未发现的缺陷，尤其是在未覆盖的硬件与主机组合上。不要将本系统用于依赖安全隔离或高可用性的场景。
 - **Duo 64M 内存边界**：CV1800B 顶部 `0x83f40000..0x84000000` 是 C906L FreeRTOS 保留区；内核
   `phy_stop=0x83f40000` 刻意不管理该区。Duo 256M 顶部 `0x8fe00000..0x90000000`（2 MiB）是 RTOS
   `fast_image` 保留区；`phy_stop=0x8fe00000` 刻意不管理该区。若自行修改内存边界常量，可能破坏协处理器系统。
@@ -50,13 +59,21 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 
 ## 已实现的加固措施
 
-- `sshd` 使用 Zig `ReleaseSafe` 编译，保留数组/切片边界与整数溢出检查（解析异常会终止该进程而非继续
-  带内存破坏运行），并 strip 调试符号。
+- `sshd`、`vela-top`、`vela-ed` 使用 Zig `ReleaseSafe` 编译，保留数组/切片边界与整数溢出检查（解析异常
+  会终止该进程而非继续带内存破坏运行），并 strip 调试符号；原生工具采用软件浮点，不依赖内核保存用户
+  FPU 状态。
 - 用户名、密码与 SSH 记录层 HMAC 比较使用常量时间比较（`timingSafeEql`）。
 - 单连接最多 6 次认证失败；超过后发送 `SSH_MSG_DISCONNECT`（reason 14）并关闭连接。
-- SSH 报文长度、填充长度、NDP/NTB 长度、DHCP 选项与 TCP/UDP 负载均有显式边界校验；`ReleaseSafe`
-  构建进一步兜底。
-- `tools/test-qemu.sh` 覆盖错误密码拒绝、失败认证后仍可正常重连、SSH exec / pty / 重连与常用命令。
+- SSH 报文长度、填充长度、rekey 期间延迟缓冲（≤64 KiB）、通道窗口/包长、SFTP 包类型/字段长度/
+  路径归一化/句柄数、legacy SCP 控制行/单路径分量/递归深度、NDP/NTB 长度、DHCP 选项、TCP/UDP 负载
+  与内核管道/socket 队列均有显式边界校验；`ReleaseSafe` 构建进一步兜底。
+- 内核 `File` 复用槽位时完整清零指针/标志（含 `nonblocking`）；socket 引入所有权规则避免已关闭连接
+  的悬空槽位；`/dev/null` 使用独立 major 2 设备而非空指针特判；PTY master 非阻塞写按内核实际接受
+  字节数更新 SSH 窗口。
+- `tools/test-qemu.sh` 覆盖错误密码拒绝、失败认证后仍可正常重连、SSH exec / pty / 交互行编辑、
+  重定向与 `/dev/null`、SFTP `scp`/`sftp`、legacy `scp -O`、rekey（客户端 RekeyLimit 与服务端 >1 MiB）、
+  `ssh -L`/`-R`、顺序重连及 `vela-top`/`vela-ed`；`usertests` 覆盖 PTY、rename/lseek 与回环 TCP/
+  `shutdown` 半关闭；`zig build ssh-host-test` 用同一协议库在主机验证。
 
 ## 安全使用建议
 
@@ -69,6 +86,9 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 5. 不要把板端当作可信存储：默认根文件系统位于 RAM，掉电即丢失；可选的 SD 持久根文件系统同样没有
    磁盘加密/完整性校验/权限隔离，且 SDHCI 实机路径尚未验证。不要在 p2 保存敏感数据；用
    `tools/make_persistent_sd.py` 前备份整卡，确认目标设备/镜像无误（脚本本身拒绝覆盖 `--base`，只写新 `--out`）。
+6. 不需要远程转发或文件传输时，不要把板端 SSH/转发端口暴露给不可信网络；端口转发可让被认证客户端
+   以板端为跳板访问相邻网络，SFTP/SCP 可读写整个 `root` 文件系统。启用 `sshd` 前请评估网络隔离，
+   并在共享环境前自行移除/裁剪相应功能或将板端置于可信 USB 直连网络。
 
 ## 报告漏洞
 

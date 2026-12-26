@@ -31,6 +31,10 @@ int main(void) {
   dup(0); // stdout
   dup(0); // stderr
 
+  // Expose /dev/null as major 2 (convenience for shell redirections/tools).
+  mkdir("dev");
+  mknod("dev/null", 2, 0);
+
   sshd_pid = start_sshd();
 
   for (;;) {
@@ -55,7 +59,11 @@ int main(void) {
         break; // shell exited; restart it
       } else if (wpid == sshd_pid) {
         printf("init: restarting sshd\n");
-        sshd_pid = start_sshd();
+        // Expose /dev/null as major 2 (convenience for shell redirections/tools).
+  mkdir("dev");
+  mknod("dev/null", 2, 0);
+
+  sshd_pid = start_sshd();
       } else if (wpid < 0) {
         // No children at all (should not happen while sh runs): restart loop.
         break;

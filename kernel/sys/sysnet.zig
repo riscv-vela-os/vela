@@ -104,7 +104,7 @@ fn pollOne(fd: i32, events: u16) u16 {
             ev = tty.pollReady(file.tty.?, file.tty_master, events);
         },
         .pipe => {
-            ev = file.pipe.?.pollReady(file.writable);
+            ev = file.pipe.?.pollReady(file.writable, events);
         },
         .inode, .device => {
             if ((events & net.pollin) != 0 and file.readable) ev |= net.pollin;

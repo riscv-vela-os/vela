@@ -8,6 +8,7 @@ const disk = @import("driver/disk.zig");
 const led = @import("driver/led.zig");
 const fs = @import("fs/fs.zig");
 const net = @import("net/net.zig");
+const null_dev = @import("null_dev.zig");
 const kmem = @import("memory/kmem.zig");
 const vm = @import("memory/vm.zig");
 const Cpu = @import("process/Cpu.zig");
@@ -42,6 +43,7 @@ pub fn main() callconv(.c) void {
         fs.Buffer.init();
         fs.Inode.init();
         fs.File.init();
+        null_dev.init();
         tty.init();
         disk.init();
         net.init();

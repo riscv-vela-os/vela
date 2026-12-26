@@ -48,6 +48,7 @@ const SYS_ioctl = 31;
 const SYS_connect = 32;
 const SYS_rename = 33;
 const SYS_lseek = 34;
+const SYS_shutdown = 35;
 
 const O_RDONLY = 0x000;
 const O_WRONLY = 0x001;
@@ -56,6 +57,7 @@ const O_CREATE = 0x200;
 const O_TRUNC = 0x400;
 
 const TIOCSWINSZ: u32 = 0x5414;
+const FIONBIO: u32 = 0x5421;
 
 fn syscall3(n: usize, a0: usize, a1: usize, a2: usize) isize {
     const ret: usize = asm volatile ("ecall"
@@ -200,6 +202,8 @@ const Xv6Sys = struct {
         out_fd: i32,
         in_open: bool,
         is_pty: bool,
+        reaped: bool = false,
+        exit_status: u32 = 0,
     };
 
     pub fn readSome(fd: Fd, buf: []u8) !usize {
@@ -226,6 +230,10 @@ const Xv6Sys = struct {
 
     pub fn shellPollFd(sh: *Shell) Fd {
         return sh.out_fd;
+    }
+
+    pub fn shellInputPollFd(sh: *Shell) Fd {
+        return sh.in_fd;
     }
 
     pub fn spawnShell(cmd: ?[]const u8, pty: bool, cols: u32, rows: u32) !Shell {
@@ -262,6 +270,8 @@ const Xv6Sys = struct {
                 .ypixel = 0,
             };
             _ = sysIoctl(master, TIOCSWINSZ, @intFromPtr(&ws));
+            var one: i32 = 1;
+            _ = sysIoctl(master, FIONBIO, @intFromPtr(&one));
             return .{
                 .pid = @intCast(pid),
                 .in_fd = master,
@@ -304,6 +314,8 @@ const Xv6Sys = struct {
         }
         sysClose(in_pipe[0]);
         sysClose(out_pipe[1]);
+        var one: i32 = 1;
+        _ = sysIoctl(in_pipe[1], FIONBIO, @intFromPtr(&one));
         return .{
             .pid = @intCast(pid),
             .in_fd = in_pipe[1],
@@ -345,6 +357,14 @@ const Xv6Sys = struct {
         }
     }
 
+    pub fn shellWriteSome(sh: *Shell, data: []const u8) !usize {
+        if (!sh.in_open) return error.Closed;
+        if (data.len == 0) return 0;
+        const r = sysWrite(sh.in_fd, data.ptr, data.len);
+        if (r < 0) return error.WriteFailed;
+        return @intCast(r);
+    }
+
     pub fn shellEof(sh: *Shell) void {
         if (sh.is_pty) {
             const eof = [_]u8{0x04};
@@ -377,16 +397,39 @@ const Xv6Sys = struct {
         sysKill(sh.pid);
     }
 
+    pub fn shellWaitStatus(sh: *Shell) u32 {
+        if (sh.reaped) return sh.exit_status;
+        var st: i32 = 0;
+        while (true) {
+            const w = sysWait(@intFromPtr(&st));
+            if (w <= 0) break;
+            if (w == sh.pid) break;
+        }
+        sh.reaped = true;
+        if (st == -1) {
+            sh.exit_status = 130;
+        } else if (st < 0) {
+            sh.exit_status = 128;
+        } else {
+            sh.exit_status = @intCast(st & 0xff);
+        }
+        return sh.exit_status;
+    }
+
     pub fn shellClose(sh: *Shell) void {
         if (sh.in_fd >= 0) {
             sysClose(sh.in_fd);
+            if (sh.out_fd == sh.in_fd) sh.out_fd = -1;
             sh.in_fd = -1;
         }
-        if (sh.out_fd >= 0 and sh.out_fd != sh.in_fd) {
+        if (sh.out_fd >= 0) {
             sysClose(sh.out_fd);
             sh.out_fd = -1;
         }
         sh.in_open = false;
+        if (!sh.reaped) {
+            _ = shellWaitStatus(sh);
+        }
     }
 
     pub fn randomSeed() [32]u8 {
@@ -543,6 +586,10 @@ const Xv6Sys = struct {
         const r = sysAccept(listener);
         if (r < 0) return error.AcceptFailed;
         return @intCast(r);
+    }
+
+    pub fn tcpShutdownWrite(fd: Fd) void {
+        _ = syscall3(SYS_shutdown, @intCast(fd), 1, 0);
     }
 
     pub fn tcpClose(fd: Fd) void {

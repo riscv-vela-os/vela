@@ -2,7 +2,7 @@
 
 本文对应 [Vela Releases](https://github.com/riscv-vela-os/vela/releases) 中的 **v1.0.0** 预构建镜像，说明如何下载、校验、烧录到 microSD 卡、启动并通过 USB-C 登录。硬件、内存布局与调试细节见 [DUO64.md](DUO64.md)、[DUO256.md](DUO256.md)；安全边界见 [SECURITY.md](../SECURITY.md)。
 
-> **`main` 开发分支新增功能（尚未包含在 v1.0.0 预构建资产中）**：可选 SDHCI p2 持久化根文件系统（需要你先运行 `zig build mkfs user` 与 `tools/make_persistent_sd.py` 生成替换 p2 的整卡镜像；SDHCI 实机路径尚未验证）、Duo 256M 254 MiB 内存扩展与文件系统 v2（单文件最大约 64 MiB）。v1.0.0 镜像的 p2 仍为官方 ext4，启动时 SDHCI 校验会安全回退到 RAM 根文件系统。持久化步骤、安全注意与首次实机验证清单见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
+> **`main` 开发分支新增功能（尚未包含在 v1.0.0 预构建资产中，v1.0.0 Release 资产保持不变）**：可选 SDHCI p2 持久化根文件系统（需要你先运行 `zig build mkfs user` 与 `tools/make_persistent_sd.py` 生成替换 p2 的整卡镜像；SDHCI 实机路径尚未验证）、Duo 256M 254 MiB 内存扩展与文件系统 v2（单文件最大约 64 MiB）；内核 PTY/回环 TCP/非阻塞管道、SSH rekey/`ssh -L -R` 端口转发/SFTP/legacy SCP、新版 bash 风格 shell 行编辑与语法，以及默认携带的 `vela-top`/`vela-ed` 原生工具。这些新 SSH/shell/工具功能仅在 QEMU/主机验证，尚未在 Duo 实机验证，也不能从 v1.0.0 预构建镜像获得。v1.0.0 镜像的 p2 仍为官方 ext4，启动时 SDHCI 校验会安全回退到 RAM 根文件系统。持久化步骤、安全注意与首次实机验证清单见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
 
 > **安全提示（请先阅读）**
 >
@@ -122,7 +122,7 @@ Windows 下如不用 Etcher/Rufus，也可用 Win32DiskImager 选择解压后的
 
 1. 先用对应官方镜像烧卡：Duo 64M 用 V1.1.4（推荐），Duo 256M 用 V2.0.1 RISC-V 镜像（**不要用 ARM64 镜像**，Duo 256M 需保持 pin 35 断开）。
 2. 将 SD 卡的 **第一个 FAT32 分区（p1）** 挂载到电脑（Windows 通常自动出现为 `boot` 盘；macOS 在 `/Volumes/boot`；Linux 用 `lsblk` 找到 `p1` 后挂载）。
-3. 备份原 `boot.sd`（以及 `fip.bin`），把下载的对应 `boot.sd` 复制为分区根目录的 `boot.sd`（v1.0.0 文件约 177–196 KiB；`main` 新构建约 182–201 KiB）：
+3. 备份原 `boot.sd`（以及 `fip.bin`），把下载的对应 `boot.sd` 复制为分区根目录的 `boot.sd`（v1.0.0 文件约 177–196 KiB；`main` 新构建约 337–357 KiB（新增内置工具与 scp））：
 
 ```bash
 # 以 p1 挂载在 /mnt/boot 为例
@@ -227,5 +227,5 @@ exit
 - **Milk-V Duo 64M（CV1800B）**：已在实机验证启动（stock U-Boot FIT）、蓝色 LED 心跳、CDC-NCM 枚举（macOS）、DHCP 自动分配（macOS 获得 `192.168.42.x`）、SSH 登录与命令执行、NCM 数据收发。最新的 pty CRLF 修复通过 QEMU 端到端测试与单元测试；串口、Linux/Windows 主机与 RNDIS 未在本次实机验证中覆盖。
 - **Milk-V Duo 256M（SG2002）**：**尚未在 Duo 256M 实机上验证**。与 Duo 64M 共用内核、DWC2/USB-NCM、DHCP 与 SSH 实现，构建产物已通过 FIT/LZMA/DTB/整卡镜像结构与启动分区校验；首次在 256M 上使用前建议先备份原卡，并保留官方 `boot.sd` 以便恢复。
 - 根文件系统在 RAM，掉电丢失；v1.0.0 无 SDHCI 驱动、不挂载官方 p2 rootfs；`main` 新增的可选 SDHCI p2 持久根盘（768 MiB）需显式生成镜像且尚未实机验证，详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。不支持 Wi-Fi/蓝牙/摄像头/TPU/以太网口/副核。
-- SSH 为演示级子集：固定主机密钥、默认公开密码、无硬件 RNG、无 rekey/SCP/SFTP/端口转发、单连接串行，详见 [SECURITY.md](../SECURITY.md)。
+- v1.0.0 的 SSH 为演示级子集：固定主机密钥、默认公开密码、无硬件 RNG、无 rekey/SCP/SFTP/端口转发、单连接串行，详见 [SECURITY.md](../SECURITY.md)。`main` 开发分支新增 rekey/端口转发/SFTP/legacy SCP 与 PTY shell，但仍是固定主机密钥/公开密码/无硬件 RNG，且新功能尚未实机验证、未包含在 v1.0.0 资产中。
 - 本项目的许可证与第三方 DTB/官方基础镜像来源见仓库 [LICENSE](../LICENSE) 与 [README 致谢](../README.md#9-致谢与许可)。

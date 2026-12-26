@@ -216,8 +216,13 @@ var icmp_reply_buf: [max_frame]u8 = undefined;
 
 // Frames received from the NIC are first queued here, then processed after
 // the driver's poll() returns (avoiding re-entrant driver calls).
-var rx_queue: [4][max_frame]u8 = undefined;
-var rx_queue_len: [4]usize = @splat(0);
+// Frames received between 10 ms timer ticks.  This used to be only 4 slots,
+// so ACK bursts or several concurrent retransmissions during a bulk transfer
+// could overflow the queue and silently drop SYNs/FIN ACKs (causing stalled
+// handshakes and lingering sockets).  The driver already bounds the number
+// of RX descriptors it can produce per poll, so mirror that queue depth.
+var rx_queue: [64][max_frame]u8 = undefined;
+var rx_queue_len: [64]usize = @splat(0);
 var rx_queue_head: usize = 0;
 var rx_queue_count: usize = 0;
 

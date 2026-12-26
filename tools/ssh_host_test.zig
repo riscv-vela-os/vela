@@ -1,22 +1,14 @@
 //! Native host test harness for user/sshlib.zig.
 //!
-//! It listens on 127.0.0.1:<port> and runs the exact SSH protocol code used by
-//! the xv6 sshd.  Shell commands are executed with /bin/sh on the host so the
-//! transport, KEX, authentication and channel layers can be verified against
-//! OpenSSH's `ssh` client without booting a VM.
+//! Listens on 127.0.0.1:2222 and runs the same SSH protocol implementation as
+//! the Vela sshd, using libc-backed descriptors, files and TCP sockets.  It is
+//! a development aid for exercising SSH transport/KEX/rekey/SFTP/forwarding
+//! against OpenSSH without booting QEMU.
 
 const std = @import("std");
 const sshlib = @import("sshlib");
 
 const c = struct {
-    extern "c" fn socket(domain: c_int, typ: c_int, protocol: c_int) c_int;
-    extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: c_uint) c_int;
-    extern "c" fn bind(fd: c_int, addr: *const anyopaque, len: c_uint) c_int;
-    extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
-    extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*c_uint) c_int;
-    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
-    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
-    extern "c" fn close(fd: c_int) c_int;
     extern "c" fn fork() c_int;
     extern "c" fn pipe(fds: *[2]c_int) c_int;
     extern "c" fn dup2(old: c_int, new: c_int) c_int;
@@ -25,25 +17,45 @@ const c = struct {
     extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
     extern "c" fn kill(pid: c_int, sig: c_int) c_int;
     extern "c" fn signal(sig: c_int, handler: usize) usize;
-    extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) c_int;
     extern "c" fn getrandom(buf: [*]u8, len: usize, flags: c_uint) isize;
     extern "c" fn __errno_location() *c_int;
-};
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn poll(fds: *anyopaque, nfds: c_ulong, timeout: c_int) c_int;
 
-const PollFd = extern struct {
-    fd: c_int,
-    events: i16,
-    revents: i16,
+    extern "c" fn host_file_open(path: [*:0]const u8, flags: c_int) c_int;
+    extern "c" fn host_file_read(fd: c_int, buf: *anyopaque, len: usize) c_int;
+    extern "c" fn host_file_write(fd: c_int, buf: *const anyopaque, len: usize) c_int;
+    extern "c" fn host_file_seek(fd: c_int, off: c_ulonglong, whence: c_int) c_longlong;
+    extern "c" fn host_file_fstat(fd: c_int, size: *c_ulonglong, ino: *c_uint, isdir: *c_int, isreg: *c_int, nlink: *c_uint) c_int;
+    extern "c" fn host_file_stat(path: [*:0]const u8, size: *c_ulonglong, ino: *c_uint, isdir: *c_int, isreg: *c_int, nlink: *c_uint) c_int;
+    extern "c" fn host_file_unlink(path: [*:0]const u8) c_int;
+    extern "c" fn host_file_mkdir(path: [*:0]const u8) c_int;
+    extern "c" fn host_file_rmdir(path: [*:0]const u8) c_int;
+    extern "c" fn host_file_rename(a: [*:0]const u8, b: [*:0]const u8) c_int;
+    extern "c" fn host_tcp_connect(a: u8, b: u8, cc: u8, d: u8, port: c_uint) c_int;
+    extern "c" fn host_tcp_listen(port: c_uint) c_int;
+    extern "c" fn host_tcp_accept(fd: c_int) c_int;
+    extern "c" fn host_tcp_close(fd: c_int) void;
+    extern "c" fn host_tcp_shutdown_write(fd: c_int) void;
+    extern "c" fn host_set_nonblock(fd: c_int) c_int;
+
+    extern "c" fn socket(domain: c_int, typ: c_int, protocol: c_int) c_int;
+    extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: c_uint) c_int;
+    extern "c" fn bind(fd: c_int, addr: *const anyopaque, len: c_uint) c_int;
+    extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
+    extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*c_uint) c_int;
 };
 
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
 const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
-const POLLIN: i16 = 1;
 const SIGPIPE: c_int = 13;
 const SIGKILL: c_int = 9;
 const SIG_IGN: usize = 1;
+const EINTR: c_int = 4;
 
 const SockAddrIn = extern struct {
     family: u16,
@@ -56,43 +68,25 @@ fn errno() c_int {
     return c.__errno_location().*;
 }
 
-fn pollFds(sock: c_int, out_fd: c_int, timeout_ms: c_int) !u64 {
-    var fds: [2]PollFd = undefined;
-    fds[0] = .{ .fd = sock, .events = POLLIN, .revents = 0 };
-    var n: c_ulong = 1;
-    if (out_fd >= 0) {
-        fds[1] = .{ .fd = out_fd, .events = POLLIN, .revents = 0 };
-        n = 2;
-    }
-    while (true) {
-        const r = c.poll(&fds, n, timeout_ms);
-        if (r < 0) {
-            if (errno() == 4) continue; // EINTR
-            return error.PollFailed;
-        }
-        var mask: u64 = 0;
-        if (fds[0].revents != 0) mask |= 1;
-        if (n == 2 and fds[1].revents != 0) mask |= 2;
-        if (mask == 0) return 0;
-        return mask;
-    }
-}
-
 const HostSys = struct {
     pub const Fd = c_int;
+    pub const FileStat = sshlib.FileStat;
+    pub const PollFd = sshlib.PollFd;
 
     pub const Shell = struct {
         pid: c_int,
         in_fd: c_int,
         out_fd: c_int,
         in_open: bool,
+        reaped: bool = false,
+        exit_status: u32 = 0,
     };
 
     pub fn readSome(fd: Fd, buf: []u8) !usize {
         while (true) {
             const r = c.read(fd, buf.ptr, buf.len);
             if (r < 0) {
-                if (errno() == 4) continue;
+                if (errno() == EINTR) continue;
                 return error.ReadFailed;
             }
             return @intCast(r);
@@ -104,7 +98,7 @@ const HostSys = struct {
         while (done < data.len) {
             const r = c.write(fd, data.ptr + done, data.len - done);
             if (r < 0) {
-                if (errno() == 4) continue;
+                if (errno() == EINTR) continue;
                 return error.WriteFailed;
             }
             if (r == 0) return error.WriteFailed;
@@ -112,13 +106,30 @@ const HostSys = struct {
         }
     }
 
-    pub fn poll2(sock: Fd, sh: ?*Shell, timeout_ms: i32) !u8 {
-        const out_fd: c_int = if (sh) |s| s.out_fd else -1;
-        const mask = try pollFds(sock, out_fd, timeout_ms);
-        return @intCast(mask);
+    pub fn poll(fds: []PollFd, timeout_ms: i32) !void {
+        if (fds.len == 0) return;
+        while (true) {
+            const r = c.poll(@ptrCast(fds.ptr), fds.len, timeout_ms);
+            if (r < 0) {
+                if (errno() == EINTR) continue;
+                return error.PollFailed;
+            }
+            return;
+        }
     }
 
-    pub fn spawnShell(cmd: ?[]const u8) !Shell {
+    pub fn shellPollFd(sh: *Shell) Fd {
+        return sh.out_fd;
+    }
+
+    pub fn shellInputPollFd(sh: *Shell) Fd {
+        return sh.in_fd;
+    }
+
+    pub fn spawnShell(cmd: ?[]const u8, pty: bool, cols: u32, rows: u32) !Shell {
+        _ = pty;
+        _ = cols;
+        _ = rows;
         var in_pipe: [2]c_int = undefined;
         var out_pipe: [2]c_int = undefined;
         if (c.pipe(&in_pipe) != 0) return error.PipeFailed;
@@ -128,7 +139,6 @@ const HostSys = struct {
         if (pid < 0) return error.ForkFailed;
 
         if (pid == 0) {
-            // Child: stdin from in_pipe[0], stdout/stderr to out_pipe[1].
             _ = c.dup2(in_pipe[0], 0);
             _ = c.dup2(out_pipe[1], 1);
             _ = c.dup2(out_pipe[1], 2);
@@ -136,10 +146,10 @@ const HostSys = struct {
             while (fd < 64) : (fd += 1) _ = c.close(fd);
 
             if (cmd) |command| {
+                if (command.len >= 1024) c._exit(127);
                 var cmd_buf: [1024]u8 = undefined;
-                const n = @min(command.len, cmd_buf.len - 1);
-                @memcpy(cmd_buf[0..n], command[0..n]);
-                cmd_buf[n] = 0;
+                @memcpy(cmd_buf[0..command.len], command);
+                cmd_buf[command.len] = 0;
                 const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", @ptrCast(&cmd_buf) };
                 _ = c.execv("/bin/sh", &argv);
             } else {
@@ -151,6 +161,7 @@ const HostSys = struct {
 
         _ = c.close(in_pipe[0]);
         _ = c.close(out_pipe[1]);
+        _ = c.host_set_nonblock(in_pipe[1]);
         return .{
             .pid = pid,
             .in_fd = in_pipe[1],
@@ -163,7 +174,7 @@ const HostSys = struct {
         while (true) {
             const r = c.read(sh.out_fd, buf.ptr, buf.len);
             if (r < 0) {
-                if (errno() == 4) continue;
+                if (errno() == EINTR) continue;
                 return error.ReadFailed;
             }
             return @intCast(r);
@@ -175,6 +186,24 @@ const HostSys = struct {
         try writeAll(sh.in_fd, data);
     }
 
+    pub fn shellWriteSome(sh: *Shell, data: []const u8) !usize {
+        if (!sh.in_open) return error.Closed;
+        if (data.len == 0) return 0;
+        while (true) {
+            const r = c.write(sh.in_fd, data.ptr, data.len);
+            if (r < 0) {
+                if (errno() == EINTR) continue;
+                if (errno() == 11) return 0; // EAGAIN
+                return error.WriteFailed;
+            }
+            return @intCast(r);
+        }
+    }
+
+    pub fn shellEof(sh: *Shell) void {
+        shellCloseWrite(sh);
+    }
+
     pub fn shellCloseWrite(sh: *Shell) void {
         if (sh.in_open) {
             _ = c.close(sh.in_fd);
@@ -182,8 +211,28 @@ const HostSys = struct {
         }
     }
 
+    pub fn shellSetWinsize(sh: *Shell, cols: u32, rows: u32) void {
+        _ = sh;
+        _ = cols;
+        _ = rows;
+    }
+
     pub fn shellKill(sh: *Shell) void {
         _ = c.kill(sh.pid, SIGKILL);
+    }
+
+    pub fn shellWaitStatus(sh: *Shell) u32 {
+        if (sh.reaped) return sh.exit_status;
+        var status: c_int = 0;
+        _ = c.waitpid(sh.pid, &status, 0);
+        sh.reaped = true;
+        const code: i32 = @intCast(status);
+        if (code < 0) {
+            sh.exit_status = 130;
+        } else {
+            sh.exit_status = @intCast((code >> 8) & 0xff);
+        }
+        return sh.exit_status;
     }
 
     pub fn shellClose(sh: *Shell) void {
@@ -192,8 +241,7 @@ const HostSys = struct {
             _ = c.close(sh.out_fd);
             sh.out_fd = -1;
         }
-        var status: c_int = 0;
-        _ = c.waitpid(sh.pid, &status, 0);
+        if (!sh.reaped) _ = shellWaitStatus(sh);
     }
 
     pub fn randomSeed() [32]u8 {
@@ -205,7 +253,6 @@ const HostSys = struct {
             got += @intCast(r);
         }
         if (got < seed.len) {
-            // Extremely unlikely fallback: mix address and a constant.
             var t: u64 = @intFromPtr(&seed) ^ 0x9e3779b97f4a7c15;
             var i = got;
             while (i < seed.len) : (i += 1) {
@@ -220,6 +267,129 @@ const HostSys = struct {
         var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
         _ = c.write(2, msg.ptr, msg.len);
+    }
+
+    fn withPath(path: []const u8, buf: *[128]u8) ![*:0]const u8 {
+        if (path.len == 0 or path.len >= buf.len) return error.BadPath;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        return @ptrCast(buf);
+    }
+
+    pub fn fileOpen(path: []const u8, flags: u32) !Fd {
+        var buf: [128]u8 = undefined;
+        const p = try withPath(path, &buf);
+        const fd = c.host_file_open(p, @intCast(flags));
+        if (fd < 0) return error.OpenFailed;
+        return fd;
+    }
+
+    pub fn fileRead(fd: Fd, buf: []u8) !usize {
+        const r = c.host_file_read(fd, buf.ptr, buf.len);
+        if (r < 0) return error.ReadFailed;
+        return @intCast(r);
+    }
+
+    pub fn fileWrite(fd: Fd, data: []const u8) !void {
+        var done: usize = 0;
+        while (done < data.len) {
+            const r = c.host_file_write(fd, data.ptr + done, data.len - done);
+            if (r < 0) return error.WriteFailed;
+            if (r == 0) return error.WriteFailed;
+            done += @intCast(r);
+        }
+    }
+
+    pub fn fileSeek(fd: Fd, offset: u64) !void {
+        if (c.host_file_seek(fd, @intCast(offset), 0) < 0) return error.SeekFailed;
+    }
+
+    pub fn fileClose(fd: Fd) void {
+        _ = c.close(fd);
+    }
+
+    fn mapStat(size: c_ulonglong, ino: c_uint, isdir: c_int, isreg: c_int, nlink: c_uint) FileStat {
+        return .{
+            .is_dir = isdir != 0,
+            .is_reg = isreg != 0,
+            .size = @intCast(size),
+            .ino = @intCast(ino),
+            .nlink = @intCast(nlink),
+        };
+    }
+
+    pub fn fileStat(path: []const u8) !FileStat {
+        var buf: [128]u8 = undefined;
+        const p = try withPath(path, &buf);
+        var size: c_ulonglong = 0;
+        var ino: c_uint = 0;
+        var isdir: c_int = 0;
+        var isreg: c_int = 0;
+        var nlink: c_uint = 0;
+        if (c.host_file_stat(p, &size, &ino, &isdir, &isreg, &nlink) != 0) return error.StatFailed;
+        return mapStat(size, ino, isdir, isreg, nlink);
+    }
+
+    pub fn fileFstat(fd: Fd) !FileStat {
+        var size: c_ulonglong = 0;
+        var ino: c_uint = 0;
+        var isdir: c_int = 0;
+        var isreg: c_int = 0;
+        var nlink: c_uint = 0;
+        if (c.host_file_fstat(fd, &size, &ino, &isdir, &isreg, &nlink) != 0) return error.StatFailed;
+        return mapStat(size, ino, isdir, isreg, nlink);
+    }
+
+    pub fn fileUnlink(path: []const u8) !void {
+        var buf: [128]u8 = undefined;
+        const p = try withPath(path, &buf);
+        if (c.host_file_unlink(p) != 0) return error.UnlinkFailed;
+    }
+
+    pub fn fileMkdir(path: []const u8) !void {
+        var buf: [128]u8 = undefined;
+        const p = try withPath(path, &buf);
+        if (c.host_file_mkdir(p) != 0) return error.MkdirFailed;
+    }
+
+    pub fn fileRmdir(path: []const u8) !void {
+        var buf: [128]u8 = undefined;
+        const p = try withPath(path, &buf);
+        if (c.host_file_rmdir(p) != 0) return error.RmdirFailed;
+    }
+
+    pub fn fileRename(old_path: []const u8, new_path: []const u8) !void {
+        var obuf: [128]u8 = undefined;
+        var nbuf: [128]u8 = undefined;
+        const o = try withPath(old_path, &obuf);
+        const n = try withPath(new_path, &nbuf);
+        if (c.host_file_rename(o, n) != 0) return error.RenameFailed;
+    }
+
+    pub fn tcpConnect(ip: [4]u8, port: u16) !Fd {
+        const fd = c.host_tcp_connect(ip[0], ip[1], ip[2], ip[3], port);
+        if (fd < 0) return error.ConnectFailed;
+        return fd;
+    }
+
+    pub fn tcpListen(port: u16) !Fd {
+        const fd = c.host_tcp_listen(port);
+        if (fd < 0) return error.ListenFailed;
+        return fd;
+    }
+
+    pub fn tcpAccept(listener: Fd) !Fd {
+        const fd = c.host_tcp_accept(listener);
+        if (fd < 0) return error.AcceptFailed;
+        return fd;
+    }
+
+    pub fn tcpShutdownWrite(fd: Fd) void {
+        c.host_tcp_shutdown_write(fd);
+    }
+
+    pub fn tcpClose(fd: Fd) void {
+        c.host_tcp_close(fd);
     }
 };
 
@@ -249,7 +419,7 @@ pub fn main() !void {
     while (true) {
         const conn = c.accept(srv, null, null);
         if (conn < 0) {
-            if (errno() == 4) continue;
+            if (errno() == EINTR) continue;
             return error.AcceptFailed;
         }
         const pid = c.fork();

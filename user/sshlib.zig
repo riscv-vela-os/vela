@@ -135,7 +135,7 @@ const msg_channel_request = 98;
 const msg_channel_success = 99;
 const msg_channel_failure = 100;
 
-const max_payload = 16384;
+const max_payload = 32768;
 const pkt_buf_size = max_payload + 512;
 const our_channel_window: u32 = 256 * 1024;
 /// Maximum failed authentication requests per connection before the server
@@ -356,6 +356,7 @@ fn randomSalt() [32]u8 {
 //   spawnShell(cmd: ?[]const u8, pty: bool, cols: u32, rows: u32) !Shell
 //   shellRead(sh, buf) !usize
 //   shellWrite(sh, data) !void
+//   shellWriteSome(sh, data) !usize  (may return 0 when the pty/pipe is full)
 //   shellEof(sh) void
 //   shellCloseWrite(sh) void
 //   shellSetWinsize(sh, cols, rows) void
@@ -368,6 +369,7 @@ fn randomSalt() [32]u8 {
 //   tcpConnect/tcpListen/tcpAccept/tcpClose
 
 pub const pollin: u16 = 0x0001;
+pub const pollout: u16 = 0x0004;
 pub const pollhup: u16 = 0x0010;
 pub const pollerr: u16 = 0x0008;
 
@@ -397,14 +399,18 @@ const max_poll_fds: usize = 16;
 const max_sftp_handles: usize = 12;
 const max_path_len: usize = 127;
 const local_channel_window: u32 = 65536;
+const shell_in_cap: usize = 65536;
 const window_adjust_threshold: u32 = 32768;
 const max_channel_payload: u32 = 16384;
 const max_defer_bytes: usize = 65536;
-const max_sftp_packet: u32 = 32768;
-const max_sftp_response: usize = 8192;
 const sftp_in_cap: usize = 65536;
-const sftp_out_cap: usize = 65536;
-const max_sftp_read: usize = 4096;
+const max_sftp_packet: u32 = sftp_in_cap - 4;
+// A v3 READ request may ask for up to 64 KiB; response needs 13 bytes of
+// header/length around the data.  Keep the output ring large enough for one
+// maximal response while an earlier one drains.
+const max_sftp_read: usize = 65536;
+const max_sftp_response: usize = max_sftp_read + 64;
+const sftp_out_cap: usize = max_sftp_response * 2;
 /// Server-initiated rekey threshold.  Client-initiated rekey (OpenSSH
 /// RekeyLimit) is always honoured; this bounds exposure of long-lived keys.
 const rekey_bytes_limit: u64 = 1024 * 1024;
@@ -490,7 +496,7 @@ pub fn Server(comptime Sys: type) type {
         };
 
         const PollAction = struct {
-            kind: enum { main, shell, fwd_socket, listener },
+            kind: enum { main, shell, shell_in, fwd_socket, listener },
             ch_local_id: u32 = 0,
             listener_idx: usize = 0,
         };
@@ -553,18 +559,30 @@ pub fn Server(comptime Sys: type) type {
         session_sub: SessionSub = .none,
         session_started: bool = false,
         session_finish_sent: bool = false,
+        sftp_eof: bool = false,
         session_pty: bool = false,
         session_cols: u32 = 80,
         session_rows: u32 = 24,
         shell: Sys.Shell = undefined,
         shell_started: bool = false,
         shell_done: bool = false,
+        shell_exit_status: u32 = 0,
         pty_prev_cr: bool = false,
 
         // Shell output queue (session channel).
         shell_out: [8192]u8 = undefined,
         shell_out_off: usize = 0,
         shell_out_end: usize = 0,
+
+        // Buffered shell stdin.  Data is accepted up to the advertised
+        // channel window and drained into the PTY/pipe without ever blocking
+        // the SSH protocol loop; window adjustments are sent only after bytes
+        // have actually been accepted by the kernel endpoint.
+        shell_in: [shell_in_cap]u8 = undefined,
+        shell_in_off: usize = 0,
+        shell_in_end: usize = 0,
+        shell_eof_pending: bool = false,
+        shell_eof_sent: bool = false,
 
         // Remote port forwarding listeners.
         listeners: [max_listeners]Listener = @splat(.{}),
@@ -1092,6 +1110,7 @@ pub fn Server(comptime Sys: type) type {
             self.sftp_in_end = 0;
             self.sftp_out_off = 0;
             self.sftp_out_end = 0;
+            self.sftp_eof = false;
         }
 
         fn cleanupSession(self: *Self) void {
@@ -1107,6 +1126,10 @@ pub fn Server(comptime Sys: type) type {
             self.session_finish_sent = false;
             self.shell_out_off = 0;
             self.shell_out_end = 0;
+            self.shell_in_off = 0;
+            self.shell_in_end = 0;
+            self.shell_eof_pending = false;
+            self.shell_eof_sent = false;
             self.session_pty = false;
             self.session_cols = 80;
             self.session_rows = 24;
@@ -1135,11 +1158,16 @@ pub fn Server(comptime Sys: type) type {
             };
             self.shell_started = true;
             self.shell_done = false;
+            self.shell_exit_status = 0;
             self.session_started = true;
             self.session_sub = .shell;
             self.session_finish_sent = false;
             self.shell_out_off = 0;
             self.shell_out_end = 0;
+            self.shell_in_off = 0;
+            self.shell_in_end = 0;
+            self.shell_eof_pending = false;
+            self.shell_eof_sent = false;
             self.pty_prev_cr = false;
         }
 
@@ -1149,6 +1177,7 @@ pub fn Server(comptime Sys: type) type {
             self.session_started = true;
             self.session_sub = .sftp;
             self.session_finish_sent = false;
+            self.sftp_eof = false;
         }
 
         fn flushShellOutput(self: *Self) !void {
@@ -1168,7 +1197,7 @@ pub fn Server(comptime Sys: type) type {
             }
             if (self.shell_done and self.shell_out_off == self.shell_out_end and !self.session_finish_sent) {
                 try self.sendChannelEof(ch);
-                try self.sendChannelRequestStatus(ch, msg_channel_request, 0);
+                try self.sendChannelRequestStatus(ch, msg_channel_request, self.shell_exit_status);
                 try self.sendChannelClose(ch);
                 self.session_finish_sent = true;
             }
@@ -1213,14 +1242,71 @@ pub fn Server(comptime Sys: type) type {
         fn flushSessionOutput(self: *Self) !void {
             switch (self.session_sub) {
                 .shell => try self.flushShellOutput(),
-                .sftp => try self.flushSftpOutput(),
+                .sftp => {
+                    try self.flushSftpOutput();
+                    try self.maybeFinishSftp();
+                },
                 .none => {},
             }
         }
 
-        fn shellInputWrite(self: *Self, data: []const u8) !void {
-            if (!self.shell_started) return;
-            Sys.shellWrite(&self.shell, data) catch return Error.WriteFailed;
+        fn maybeFinishSftp(self: *Self) !void {
+            if (self.session_sub != .sftp or !self.sftp_eof or self.session_finish_sent) return;
+            const idx = self.activeSessionIndex() orelse return;
+            if (self.sftp_in_off != self.sftp_in_end) return;
+            if (self.sftp_out_off != self.sftp_out_end) return;
+            const ch = &self.channels[idx];
+            if (!ch.open_confirmed) return;
+            self.session_finish_sent = true;
+            try self.sendChannelEof(ch);
+            try self.sendChannelRequestStatus(ch, msg_channel_request, 0);
+            try self.sendChannelClose(ch);
+        }
+
+        fn compactShellIn(self: *Self) void {
+            if (self.shell_in_off == 0)
+                return;
+            if (self.shell_in_off == self.shell_in_end) {
+                self.shell_in_off = 0;
+                self.shell_in_end = 0;
+                return;
+            }
+            const remain = self.shell_in_end - self.shell_in_off;
+            std.mem.copyForwards(u8, self.shell_in[0..remain], self.shell_in[self.shell_in_off..self.shell_in_end]);
+            self.shell_in_off = 0;
+            self.shell_in_end = remain;
+        }
+
+        /// Drain as much buffered stdin as the PTY/pipe accepts without
+        /// blocking.  Only bytes accepted by the kernel count against the SSH
+        /// channel window, so a slow/non-reading program cannot deadlock the
+        /// protocol loop or let a peer overflow the queue.
+        fn flushShellInput(self: *Self, idx: usize) !void {
+            if (!self.shell_started or self.shell_done)
+                return;
+            while (self.shell_in_off < self.shell_in_end) {
+                const slice = self.shell_in[self.shell_in_off..self.shell_in_end];
+                const n = Sys.shellWriteSome(&self.shell, slice) catch break;
+                if (n == 0)
+                    break;
+                self.shell_in_off += n;
+                try self.noteChannelConsumed(idx, @intCast(n));
+            }
+            if (self.shell_in_off == self.shell_in_end) {
+                self.shell_in_off = 0;
+                self.shell_in_end = 0;
+            }
+            if (self.shell_in_off == self.shell_in_end and self.shell_eof_pending and !self.shell_eof_sent) {
+                if (self.session_pty) {
+                    const eof = [_]u8{0x04};
+                    const n = Sys.shellWriteSome(&self.shell, &eof) catch 0;
+                    if (n == 1)
+                        self.shell_eof_sent = true;
+                } else {
+                    Sys.shellEof(&self.shell);
+                    self.shell_eof_sent = true;
+                }
+            }
         }
 
         fn sessionInput(self: *Self, idx: usize, data: []const u8) !void {
@@ -1229,8 +1315,15 @@ pub fn Server(comptime Sys: type) type {
                     // Not started yet: ignore bytes (or client typed ahead).
                 },
                 .shell => {
-                    try self.shellInputWrite(data);
-                    try self.noteChannelConsumed(idx, @intCast(data.len));
+                    if (!self.shell_started)
+                        return;
+                    if (self.shell_in_off > 0)
+                        self.compactShellIn();
+                    if (data.len > shell_in_cap - self.shell_in_end)
+                        return Error.Protocol;
+                    @memcpy(self.shell_in[self.shell_in_end..][0..data.len], data);
+                    self.shell_in_end += data.len;
+                    try self.flushShellInput(idx);
                 },
                 .sftp => {
                     try self.sftpInput(idx, data);
@@ -1548,6 +1641,12 @@ pub fn Server(comptime Sys: type) type {
                         try self.sftpStatus(id, fx_failure, "read failed");
                         return;
                     };
+                    if (got == 0) {
+                        // SFTP v3 signals EOF with SSH_FX_EOF, not an empty
+                        // DATA response (OpenSSH clients otherwise retry).
+                        try self.sftpStatus(id, fx_eof, "end of file");
+                        return;
+                    }
                     var b = try self.sftpBegin(fxp_data, id);
                     try b.putString(self.sftp_io[0..got]);
                     try self.sftpFinish(&b);
@@ -1702,11 +1801,16 @@ pub fn Server(comptime Sys: type) type {
                         _ = try r.getU32();
                         _ = try r.getU32();
                     }
-                    const ext_count = try r.getU32();
-                    var ei: u32 = 0;
-                    while (ei < ext_count and ei < 16) : (ei += 1) {
-                        _ = try r.getString();
-                        _ = try r.getString();
+                    // Extended attribute pairs are present only when flag
+                    // 0x80000000 is set (SFTP v3).
+                    if (attrs & 0x8000_0000 != 0) {
+                        const ext_count = try r.getU32();
+                        var ei: u32 = 0;
+                        while (ei < ext_count and ei < 16) : (ei += 1) {
+                            _ = try r.getString();
+                            _ = try r.getString();
+                        }
+                        if (ext_count > 16) return Error.Malformed;
                     }
                     try self.sftpStatus(id, fx_ok, "");
                 },
@@ -2007,8 +2111,8 @@ pub fn Server(comptime Sys: type) type {
                 _ = try r.getU32(); // py
                 _ = try r.getString(); // modes
                 self.session_pty = true;
-                self.session_cols = std.math.clamp(cols, 1, 500);
-                self.session_rows = std.math.clamp(rows, 1, 200);
+                self.session_cols = if (cols == 0) 80 else std.math.clamp(cols, 1, 500);
+                self.session_rows = if (rows == 0) 24 else std.math.clamp(rows, 1, 200);
                 if (self.shell_started and self.session_sub == .shell) {
                     Sys.shellSetWinsize(&self.shell, self.session_cols, self.session_rows);
                 }
@@ -2022,16 +2126,22 @@ pub fn Server(comptime Sys: type) type {
                     if (want_reply) try self.sendChannelReplyFor(ch, false);
                     return;
                 }
+                self.startSessionShell(null) catch {
+                    if (want_reply) try self.sendChannelReplyFor(ch, false);
+                    return;
+                };
                 if (want_reply) try self.sendChannelReplyFor(ch, true);
-                try self.startSessionShell(null);
             } else if (std.mem.eql(u8, req_type, "exec")) {
                 const cmd = try r.getString();
-                if (self.session_started) {
+                if (self.session_started or cmd.len >= 1023) {
                     if (want_reply) try self.sendChannelReplyFor(ch, false);
                     return;
                 }
+                self.startSessionShell(cmd) catch {
+                    if (want_reply) try self.sendChannelReplyFor(ch, false);
+                    return;
+                };
                 if (want_reply) try self.sendChannelReplyFor(ch, true);
-                try self.startSessionShell(cmd);
             } else if (std.mem.eql(u8, req_type, "subsystem")) {
                 const sub = try r.getString();
                 if (self.session_started) {
@@ -2042,15 +2152,18 @@ pub fn Server(comptime Sys: type) type {
                     if (want_reply) try self.sendChannelReplyFor(ch, false);
                     return;
                 }
+                self.startSessionSftp() catch {
+                    if (want_reply) try self.sendChannelReplyFor(ch, false);
+                    return;
+                };
                 if (want_reply) try self.sendChannelReplyFor(ch, true);
-                try self.startSessionSftp();
             } else if (std.mem.eql(u8, req_type, "window-change")) {
                 const cols = try r.getU32();
                 const rows = try r.getU32();
                 _ = try r.getU32();
                 _ = try r.getU32();
-                self.session_cols = std.math.clamp(cols, 1, 500);
-                self.session_rows = std.math.clamp(rows, 1, 200);
+                self.session_cols = if (cols == 0) 80 else std.math.clamp(cols, 1, 500);
+                self.session_rows = if (rows == 0) 24 else std.math.clamp(rows, 1, 200);
                 if (self.shell_started and self.session_sub == .shell and self.session_pty) {
                     Sys.shellSetWinsize(&self.shell, self.session_cols, self.session_rows);
                 }
@@ -2154,8 +2267,9 @@ pub fn Server(comptime Sys: type) type {
                     const ch = &self.channels[idx];
                     ch.remote_window = @min(ch.remote_window +| bytes, 16 * 1024 * 1024);
                     if (ch.kind == .session) {
-                        try self.flushSessionOutput();
                         if (self.session_sub == .sftp) try self.sftpProcess(idx);
+                        try self.flushSessionOutput();
+                        if (self.session_sub == .sftp) try self.maybeFinishSftp();
                     }
                 },
                 msg_channel_data => {
@@ -2170,8 +2284,24 @@ pub fn Server(comptime Sys: type) type {
                     const recipient = try r.getU32();
                     const idx = self.findChannelByLocal(recipient) orelse return;
                     const ch = &self.channels[idx];
-                    if (ch.kind == .session and self.session_sub == .shell and self.shell_started) {
-                        Sys.shellEof(&self.shell);
+                    if (ch.kind == .session) {
+                        switch (self.session_sub) {
+                            .shell => {
+                                if (self.shell_started and !self.shell_done) {
+                                    self.shell_eof_pending = true;
+                                    try self.flushShellInput(idx);
+                                }
+                            },
+                            .sftp => {
+                                self.sftp_eof = true;
+                                try self.sftpProcess(idx);
+                                try self.flushSftpOutput();
+                                try self.maybeFinishSftp();
+                            },
+                            .none => {},
+                        }
+                    } else if (ch.kind == .direct_tcpip or ch.kind == .forwarded_tcpip) {
+                        if (ch.socket_fd >= 0) Sys.tcpShutdownWrite(ch.socket_fd);
                     }
                 },
                 msg_channel_close => {
@@ -2271,6 +2401,7 @@ pub fn Server(comptime Sys: type) type {
             const n = Sys.shellRead(&self.shell, self.shell_out[0..max_read]) catch 0;
             if (n == 0) {
                 self.shell_done = true;
+                self.shell_exit_status = Sys.shellWaitStatus(&self.shell);
                 try self.flushSessionOutput();
                 return;
             }
@@ -2398,14 +2529,20 @@ pub fn Server(comptime Sys: type) type {
             self.session_sub = .none;
             self.session_started = false;
             self.session_finish_sent = false;
+            self.sftp_eof = false;
             self.session_pty = false;
             self.session_cols = 80;
             self.session_rows = 24;
             self.shell_started = false;
             self.shell_done = false;
+            self.shell_exit_status = 0;
             self.pty_prev_cr = false;
             self.shell_out_off = 0;
             self.shell_out_end = 0;
+            self.shell_in_off = 0;
+            self.shell_in_end = 0;
+            self.shell_eof_pending = false;
+            self.shell_eof_sent = false;
             self.sftp_initialized = false;
             self.sftp_in_off = 0;
             self.sftp_in_end = 0;
@@ -2471,6 +2608,10 @@ pub fn Server(comptime Sys: type) type {
                         self.flushSftpOutput() catch {
                             break;
                         };
+                        self.maybeFinishSftp() catch |e| {
+                            Sys.log("sshd: sftp finish error: {s}", .{@errorName(e)});
+                            break;
+                        };
                     }
                 }
 
@@ -2481,15 +2622,36 @@ pub fn Server(comptime Sys: type) type {
                 acts[nfds] = .{ .kind = .main };
                 nfds += 1;
 
-                if (self.session_sub == .shell and self.shell_started and !self.shell_done and
-                    self.shell_out_off == self.shell_out_end and nfds < max_poll_fds)
-                {
+                if (self.session_sub == .shell and self.shell_started and !self.shell_done) {
                     if (self.activeSessionIndex()) |si| {
                         const ch = &self.channels[si];
-                        if (ch.active and ch.open_confirmed and ch.remote_window > 0) {
-                            pfds[nfds] = .{ .fd = Sys.shellPollFd(&self.shell), .events = pollin, .revents = 0 };
-                            acts[nfds] = .{ .kind = .shell, .ch_local_id = ch.local_id };
-                            nfds += 1;
+                        if (ch.active and ch.open_confirmed) {
+                            const want_out = self.shell_out_off == self.shell_out_end and ch.remote_window > 0;
+                            const want_in = self.shell_in_off != self.shell_in_end or
+                                (self.shell_eof_pending and !self.shell_eof_sent);
+                            const out_fd = Sys.shellPollFd(&self.shell);
+                            const in_fd = Sys.shellInputPollFd(&self.shell);
+                            if (out_fd == in_fd) {
+                                if ((want_out or want_in) and nfds < max_poll_fds) {
+                                    var sev: u16 = 0;
+                                    if (want_out) sev |= pollin;
+                                    if (want_in) sev |= pollout;
+                                    pfds[nfds] = .{ .fd = out_fd, .events = sev, .revents = 0 };
+                                    acts[nfds] = .{ .kind = .shell, .ch_local_id = ch.local_id };
+                                    nfds += 1;
+                                }
+                            } else {
+                                if (want_out and nfds < max_poll_fds) {
+                                    pfds[nfds] = .{ .fd = out_fd, .events = pollin, .revents = 0 };
+                                    acts[nfds] = .{ .kind = .shell, .ch_local_id = ch.local_id };
+                                    nfds += 1;
+                                }
+                                if (want_in and nfds < max_poll_fds) {
+                                    pfds[nfds] = .{ .fd = in_fd, .events = pollout, .revents = 0 };
+                                    acts[nfds] = .{ .kind = .shell_in, .ch_local_id = ch.local_id };
+                                    nfds += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -2534,8 +2696,22 @@ pub fn Server(comptime Sys: type) type {
                         .shell => {
                             const si = self.activeSessionIndex() orelse continue;
                             if (self.channels[si].local_id != acts[ai].ch_local_id) continue;
-                            self.handleShellReadable() catch |e| {
-                                Sys.log("sshd: shell read error: {s}", .{@errorName(e)});
+                            if ((pfds[ai].revents & pollout) != 0) {
+                                self.flushShellInput(si) catch |e| {
+                                    Sys.log("sshd: shell write error: {s}", .{@errorName(e)});
+                                };
+                            }
+                            if ((pfds[ai].revents & (pollin | pollhup | pollerr)) != 0) {
+                                self.handleShellReadable() catch |e| {
+                                    Sys.log("sshd: shell read error: {s}", .{@errorName(e)});
+                                };
+                            }
+                        },
+                        .shell_in => {
+                            const si = self.activeSessionIndex() orelse continue;
+                            if (self.channels[si].local_id != acts[ai].ch_local_id) continue;
+                            self.flushShellInput(si) catch |e| {
+                                Sys.log("sshd: shell write error: {s}", .{@errorName(e)});
                             };
                         },
                         .fwd_socket => {

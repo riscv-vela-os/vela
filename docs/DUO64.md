@@ -18,7 +18,7 @@
 | DRAM | 64 MiB SIP @ `0x80000000` | 256 MiB SIP @ `0x80000000` |
 | 官方 DTB memory | `0x80000000..0x83f40000`（`0x3f40000` = 63.25 MiB）；顶部 `0x83f40000..0x84000000` 的 `0xc0000` 为 C906L FreeRTOS `fast_image` 保留区 | `0x80000000..0x8fe00000`（254 MiB）；顶部 `0x8fe00000..0x90000000`（2 MiB）为 RTOS `fast_image` 保留区 |
 | 本内核 `phy_stop` | **`0x83f40000`**（不触碰 FreeRTOS 保留区与顶部） | **`0x8fe00000`**（官方 DTB 的 254 MiB 边界，保留顶部 2 MiB） |
-| 本内核内存布局 | 低区 `0x80000000` 起为 OpenSBI/FSBL 保留（SDK memmap 预留 512 KiB；官方 DTB `memreserve` V1 为 512 KiB、V2 为 256 KiB）；内核 link `0x80200000`，`end=0x80aae898`；页分配器初始 13,457 页（约 52.57 MiB） | 内核 `0x80200000` 起，`end=0x80aae888`，初始 62,289 页（约 243.32 MiB）；`0x8fe00000..0x90000000` 不触碰 |
+| 本内核内存布局 | 低区 `0x80000000` 起为 OpenSBI/FSBL 保留（SDK memmap 预留 512 KiB；官方 DTB `memreserve` V1 为 512 KiB、V2 为 256 KiB）；内核 link `0x80200000`，`end=0x80ada440`；页分配器初始 13,413 页（约 52.39 MiB；v1.0.0 为 13,457 页） | 内核 `0x80200000` 起，`end=0x80ad9438`，初始 62,246 页（约 243.15 MiB；v1.0.0 为 62,289 页）；`0x8fe00000..0x90000000` 不触碰 |
 | UART0 | `0x04140000`，IRQ 44，DW-APB UART（32 位寄存器、步长 4，`reg-shift=2`） | 同左 |
 | CLINT / timebase | `0x74000000`，25 MHz（S-mode 通过 SBI TIME） | 同左 |
 | PLIC | `0x70000000`（T-Head 变体，本内核轮询，不使用） | 同左 |
@@ -61,14 +61,14 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 
 ### 2.2 构建产物（`zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`）
 
-- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 201 KiB）**：FIT 镜像，包含：
+- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 357 KiB）**：FIT 镜像，包含：
   - `kernel-1`：**LZMA** 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；官方 V1.1.4 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`，V2 也有 LZMA，因此必须用 LZMA（与官方 `boot.sd` 的 `LZMA_Alone` 头 `5d 00 00 00 04 ff..` 一致，不能改成 gzip）；
   - `fdt-1`：`tools/duo64-v1.dtb`（flat_dt、sha256）；
   - `fdt-2`：`tools/duo64-v2.dtb`（flat_dt、sha256）；
   - `configurations/default = "config-cv1800b_milkv_duo_sd"`，另有 `config-cv1800b_milkv_duo_musl_riscv64_sd`。
   - 已用 U-Boot `dumpimage -l` 验证两个配置均能被解析；解压 `kernel-1` 的 LZMA 数据与本地 `Image`、解包 `fdt-1/2` 与 `tools/duo64-v1.dtb`/`duo64-v2.dtb` 逐字节一致。
 - **`zig-out/duo64/boot-ncm.sd` / `boot-rndis.sd`**：按 `-Dduo-usb-net` 命名的同一 FIT 副本，便于同时保留两种 USB 网络模式。
-- **`zig-out/duo64/Image`**：RISC-V Linux 风格平铺镜像：64 字节头位于 `0x80200000`，`code0 = 0x0400006f (jal x0,+64)`，`text_offset=0x200000`，`image_size=9103512`（约 8.68 MiB），覆盖所有段与补零 BSS，magic `"RISCV\0\0\0"` + `"RSC\x05"`，入口 `0x80200040`（含 4 MiB 根文件系统；FIT 内 LZMA 内核约 160.53 KiB）。
+- **`zig-out/duo64/Image`**：RISC-V Linux 风格平铺镜像：64 字节头位于 `0x80200000`，`code0 = 0x0400006f (jal x0,+64)`，`text_offset=0x200000`，`image_size=9282624`（约 8.85 MiB），覆盖所有段与补零 BSS，magic `"RISCV\0\0\0"` + `"RSC\x05"`，入口 `0x80200040`（含 4 MiB 根文件系统与 `sshd`/`scp`/`vela-top`/`vela-ed` 等用户程序）。
 - **`zig-out/duo64/boot.scr`**：legacy U-Boot 脚本（`booti`）；**Duo 64M stock V1.1.4 U-Boot 禁用了 `CONFIG_CMD_BOOTI`、`CONFIG_LEGACY_IMAGE_FORMAT` 与 `CONFIG_CMD_SOURCE`**，因此该文件与 `Image` 不能用于 V1 stock U-Boot 的备用启动，仅适用于其他/自定义 U-Boot 或调试。
 - **`zig-out/duo64/kernel.elf`**：同一内核 ELF（入口 `0x80200040`），用于 `bootelf` / GDB 调试。
 - 链接基址仍为 `0x80200000`（`_entry=0x80200040`）。不能改成非页对齐基址：Zig 0.17-dev 的 LLD 在非页对齐 + `ReleaseSafe` + `--gc-sections` 下会丢失大 `.rodata`（ramdisk 被静默丢弃，内核缩到 ~1.4 MB 且根文件系统失效）。
@@ -104,11 +104,11 @@ CV1800B 的官方 DTB 与 SDK `memmap.py` 表明：
 `kernel/platform.zig` 因此为 `duo64` 设置 `phy_stop = 0x83f40000`。启动日志会显示：
 
 ```text
-[INFO ] kmem    | Claiming memory from 0x80aaf000 to 0x83f40000
-[INFO ] kmem    | 13457 pages claimed
+[INFO ] kmem    | Claiming memory from 0x80adb000 to 0x83f40000
+[INFO ] kmem    | 13413 pages claimed
 ```
 
-不要为了"多用 768 KiB"把 `phy_stop` 改成 `0x84000000`，否则页分配器可能覆盖协处理器 RTOS 区域并破坏系统稳定性。内核自身（`end=0x80aae898`，页对齐后从 `0x80aaf000` 起分配）到 `phy_stop` 之间约有 52.57 MiB 空闲物理内存，足够 xv6 的进程、页表、socket 缓冲与 4 MiB ramfs（以 `free` 输出为准，进程运行后会减少）。
+不要为了"多用 768 KiB"把 `phy_stop` 改成 `0x84000000`，否则页分配器可能覆盖协处理器 RTOS 区域并破坏系统稳定性。内核自身（`end=0x80ada440`，页对齐后从 `0x80adb000` 起分配）到 `phy_stop` 之间约有 52.39 MiB 空闲物理内存，足够 xv6 的进程、页表、socket 缓冲与 4 MiB ramfs（以 `free` 输出为准，进程运行后会减少）。
 
 ## 4. 串口控制台
 
@@ -159,7 +159,7 @@ ssh root@192.168.42.1      # root / milkv
 2. **UART0 控制台**：pin16/17/18 115200 8N1；本次未接串口验证。
 3. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建产物已编译和单测，未做主机实机枚举与数据链路测试。
 4. **Linux/Windows 主机**：本次只验证 macOS 原生 NCM；Linux `cdc_ncm`/Windows 10+ 内置 NCM 未在本次实机覆盖。
-5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志与 SDHCI 代码略增，初始为 `13457 pages claimed`（约 52.57 MiB），尚未实机复测。
+5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志与 SDHCI 代码略增，初始为 `13413 pages claimed`（约 52.39 MiB），尚未实机复测。
 6. **USB 热插拔/重枚举**：插入后枚举正常；反复拔插下的 `USBRST` 状态复位仍需更多回归。
 7. **RNDIS/其他接口**：若发现异常，按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志，并在 Issue 中附主机系统、USB 描述符与抓包信息。
 8. **SDHCI 持久化 p2（`main` 新增，未实机验证）**：先用官方 ext4 p2 卡确认能安全回退 RAM 盘（串口 `SD partition 2 has no compatible Vela filesystem ...; using RAM disk`）；再用 [PERSISTENT_SD.md](PERSISTENT_SD.md) 生成持久整卡镜像，验证 `SDHCI: persistent Vela root on p2`、`df` 显示 `sd0`、写文件断电重启后仍在、删除大文件后块回收。注意 CV1800B 与 Duo 256M 的 pinmux 偏移不同（`pad_func` 按平台选择）。
@@ -171,7 +171,7 @@ ssh root@192.168.42.1      # root / milkv
 - `zig test kernel/net/ncm.zig`、`rndis.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig`：协议与 SD 文件系统探测单元测试。
 - `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe` 后检查（`--compression lzma` 为默认；若 FIT 内出现 `gzip`，V1 U-Boot 会因 `CONFIG_GZIP` 未启用而失败）：
   - `readelf -h zig-out/duo64/kernel.elf` 入口 `0x80200040`；
-  - `llvm-nm -n zig-out/duo64/kernel.elf | grep -E ' (end|etext)$'`：`end=0x80aae898`、`etext=0x8021b000`，应远低于 `0x83f40000`；
+  - `llvm-nm -n zig-out/duo64/kernel.elf | grep -E ' (end|etext)$'`：`end=0x80ada440`、`etext=0x80220000`，应远低于 `0x83f40000`；
   - `dumpimage -l zig-out/duo64/boot.sd` 应显示默认配置 `config-cv1800b_milkv_duo_sd`、第二配置 `config-cv1800b_milkv_duo_musl_riscv64_sd`、`kernel-1`（Compression: lzma compressed）、`fdt-1`、`fdt-2`。
 - 硬件日志：`-Dlog-level=debug` 打开 `net`/DHCP 调试日志；DWC2 可在 `kernel/driver/dwc2_rndis.zig` 临时加 `log.debug`。
 - 若需调整板级参数：`kernel/platform.zig` 中 `phy_stop`、`duo_usb_net`、`net_ip/net_mask/net_mac`；USB PHY/时钟/复位集中在 `dwc2_rndis.zig` 的 `phyClockResetInit()`。

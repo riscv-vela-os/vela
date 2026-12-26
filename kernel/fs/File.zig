@@ -23,6 +23,7 @@ tty: ?*tty_mod.Tty,
 tty_master: bool,
 offset: u32,
 major: u16,
+nonblocking: bool = false,
 
 const Self = @This();
 
@@ -47,6 +48,7 @@ pub var device_switches: [param.n_dev]DeviceSwitch = @splat(.{
 });
 pub const DeviceSwitchID = enum(usize) {
     console = 1,
+    null_dev = 2,
 };
 
 var file_table = struct {
@@ -81,7 +83,23 @@ pub fn alloc() !*Self {
 
     for (&file_table.files) |*file| {
         if (file.ref == 0) {
-            file.ref = 1;
+            // Reset every field, not just ref/type: a recycled slot must not
+            // inherit readable/writable flags, nonblocking mode, or pointers
+            // from the previous file.
+            file.* = .{
+                .type = .none,
+                .ref = 1,
+                .readable = false,
+                .writable = false,
+                .pipe = null,
+                .inode = null,
+                .socket = null,
+                .tty = null,
+                .tty_master = false,
+                .offset = 0,
+                .major = 0,
+                .nonblocking = false,
+            };
             return file;
         }
     }
@@ -226,7 +244,7 @@ pub fn write(self: *Self, user_virt_addr: u64, len: u32) !u32 {
     switch (self.type) {
         .pipe => {
             assert(self.pipe != null);
-            return try self.pipe.?.write(user_virt_addr, len);
+            return try self.pipe.?.write(user_virt_addr, len, self.nonblocking);
         },
         .device => {
             if (self.major >= param.n_dev) return Error.MajorOutOfRange;
@@ -286,7 +304,7 @@ pub fn write(self: *Self, user_virt_addr: u64, len: u32) !u32 {
         },
         .tty => {
             assert(self.tty != null);
-            return try tty_mod.write(self.tty.?, self.tty_master, true, user_virt_addr, len);
+            return try tty_mod.write(self.tty.?, self.tty_master, true, user_virt_addr, len, self.nonblocking);
         },
         .none => {
             unreachable;
