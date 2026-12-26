@@ -103,6 +103,7 @@ OPTIMIZE=ReleaseSafe tools/test-qemu.sh                   # 测试 ReleaseSafe �
 zig test kernel/net/rndis.zig        # RNDIS 协议编解码（2 个测试）
 zig test kernel/net/ncm.zig          # CDC-NCM NTB16 编解码与通知包（3 个测试）
 zig test kernel/net/dhcp.zig         # DHCP DISCOVER/OFFER/REQUEST/ACK（1 个测试）
+zig test kernel/fs/sdprobe.zig       # SD p2 MBR/超级块/日志头/根 inode 校验（4 个测试）
 zig build ssh-host-test              # 原生主机 SSH 协议测试服务，监听 127.0.0.1:2222，root/milkv
 ```
 
