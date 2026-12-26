@@ -5,7 +5,7 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 
 ## 支持的版本
 
-仅最新的 `main` 分支接收安全修复；项目不提供 LTS 或历史版本安全维护。
+仅最新的 `main` 分支与最新 GitHub Release 接收安全修复；项目不提供 LTS 或历史版本安全维护。发布资产请从官方仓库 Releases 下载并用随附的 `SHA256SUMS` 校验；不要把来源不明的第三方修改镜像当作官方镜像使用。
 
 ## 威胁模型与设计边界
 
@@ -32,9 +32,10 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
   （freestanding xv6 用户程序无 libc stack canary）或 W^X 强化。
 - **USB/DHCP**：板端在 `192.168.42.1/24` 上运行 DHCP 服务器且不提供路由/DNS；同一 USB 链路上的
   主机都在同一二层广播域内，请仅连接可信主机。
-- **硬件验证**：DWC2 USB、CDC-NCM/RNDIS、CV1800B/SG2002 UART、官方 U-Boot `boot.sd` 加载流程
-  （含 Duo 64M 的 V1/V2 双配置 FIT 与 64 MiB 内存布局）尚未在真实 Milk-V Duo 或 Duo 256M 硬件上验证，
-  可能包含未发现的缺陷。
+- **硬件验证**：截至 v1.0.0，Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、DWC2/CDC-NCM
+  枚举（macOS）、DHCP 与 SSH 登录；**Milk-V Duo 256M（SG2002）尚未在实机上验证**，且串口、Linux/Windows
+  主机、RNDIS 模式未在本次实机验证中覆盖。共享代码中仍可能存在未发现的缺陷，尤其是在未覆盖的硬件与主机组合上。
+  不要将本系统用于依赖安全隔离或高可用性的场景。
 - **Duo 64M 内存边界**：CV1800B 顶部 `0x83f40000..0x84000000` 是 C906L FreeRTOS 保留区；内核
   `phy_stop=0x83f40000` 刻意不管理该区。若自行修改内存边界常量，可能破坏协处理器系统。
 - **USB 网卡同网段**：Duo 64M / Duo 256M 默认均为 `192.168.42.1/24` 且运行 DHCP；不要把 USB 网卡
@@ -53,10 +54,12 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 ## 安全使用建议
 
 1. 仅在可信 USB 主机或本机 QEMU 调试环境中运行；不要把 USB 网卡加入桥接网络或做端口映射到公网。
-2. 在任何共享环境使用前，修改 `user/sshd.zig` 的 `sshd_password` 与 `user/sshlib.zig` 的
+2. 只从官方仓库 Releases 下载预构建镜像并核对 `SHA256SUMS`；整卡镜像包含官方 Milk-V 基础镜像中的
+   `fip.bin` 与未挂载的 p2 rootfs，烧录前确认来源可信。
+3. 在任何共享环境使用前，修改 `user/sshd.zig` 的 `sshd_password` 与 `user/sshlib.zig` 的
    `HOST_KEY_SEED`，并重新构建、烧录 `boot.sd`。
-3. 不需要 SSH 时，可在构建中移除 `sshd`（或禁止 `init` 启动它），仅保留串口控制台。
-4. 不要把板端当作可信存储：根文件系统位于 RAM，掉电即丢失，且没有磁盘加密/权限隔离。
+4. 不需要 SSH 时，可在构建中移除 `sshd`（或禁止 `init` 启动它），仅保留串口控制台。
+5. 不要把板端当作可信存储：根文件系统位于 RAM，掉电即丢失，且没有磁盘加密/权限隔离。
 
 ## 报告漏洞
 

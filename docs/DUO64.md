@@ -2,7 +2,12 @@
 
 本文记录 `-Dplatform=duo64` 的硬件依据、与 Duo 256M（SG2002）的差异、官方启动/USB 网络/串口标准、内存边界，以及**在真实板卡上首次启动时**建议检查的项目。与 Duo 256M 共用的大部分实现见 [ARCHITECTURE.md](ARCHITECTURE.md)、[DUO256.md](DUO256.md)，官方文档逐项对照见 [OFFICIAL_COMPLIANCE.md](OFFICIAL_COMPLIANCE.md)。
 
-> **重要**：开发环境没有真实 Milk-V Duo（64M / CV1800B）硬件。本文中的 CV1800B 内存布局、DWC2/USB PHY、UART0、双配置 FIT `boot.sd` 实际启动路径仅完成代码实现、编译、协议单元测试与 FIT/DTB 工具校验，**尚未在硬件上验证**。QEMU 验证的是共享软件路径（见文末）。
+> **实机验证状态（2026-12-26）**：Milk-V Duo 64M（CV1800B）已实机验证以下路径：
+> - 官方基础镜像卡替换 `boot.sd` 后，由 stock U-Boot 以 FIT `bootm` 启动内核（实测为 V1 配置路径；V2 双配置 FIT 结构通过 `dumpimage`/LZMA/DTB 校验，未单独实机测试）；
+> - 内核/用户态运行、蓝色 LED 约 1 Hz 心跳、DWC2 USB 480 Mbps 枚举（`0525:a4a1`，`vela NCM`）、macOS 原生 NCM 驱动绑定、数据接口 `SET_INTERFACE` alt 1、EP1 链路通知、DHCP 自动获取地址（macOS 获得 `192.168.42.101`）、SSH `root@192.168.42.1` 登录与命令执行；
+> - 实机过程中定位并修复了 T-Head 叶子 PTE 属性位未屏蔽导致的首次 `exec` 崩溃、`SET_INTERFACE` 标准请求号错误（应为 `0x0B`）导致 macOS 永不切换 alt 1、`iMACAddress` 与板端 MAC 相同、NCM 通知时序以及 pty 输出缺少 `\r` 导致的换行错位。
+>
+> **尚未实机覆盖**：串口控制台、RNDIS 模式、Linux/Windows 主机、V2 官方基础卡；**Duo 256M 尚未实机验证**。烧录和首次连接步骤见 [FLASHING.md](FLASHING.md)。
 
 ## 1. 硬件概况与平台差异
 
@@ -70,7 +75,7 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 
 ### 2.3 官方流程烧录/启动步骤
 
-1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。
+1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。发布版可直接使用 GitHub Release 提供的整卡镜像 `vela-duo64-v1.0.0.img.zip`，或下载 `vela-duo64-v1.0.0-boot.sd` 替换卡上 p1 的 `boot.sd`；步骤和校验见 [FLASHING.md](FLASHING.md)。
 2. 挂载 SD 卡 p1 FAT 分区，备份原有 `fip.bin` 与 `boot.sd`。
 3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 上的 `boot.sd`（**保留 `fip.bin` 与 p2 rootfs 不变**）。若使用 RNDIS 构建，将 `boot-rndis.sd` 重命名为 `boot.sd` 覆盖。
 4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。p2 rootfs 不会被挂载。
@@ -119,7 +124,8 @@ Duo 64M 与 Duo 256M 的 USB 硬件寄存器布局一致：
 - USB2 PHY：top syscon `0x03000000 + 0x48`（bit1 VBUS_POWER 清 0，bit6 ID_OVERWRITE_EN、bit7 ID_OVERWRITE_MODE=device 置 1）；
 - 时钟：`CLK_EN_1 (0x03002004)` bit28 AXI4_USB / bit29 APB_USB / bit30 USB_125M / bit31 USB_33K；`CLK_EN_2 (0x03002008)` bit0 USB_12M；`CLK_BYP_0 (0x03002030)` bit17/18 是旁路选择：**写 0** 选 FPLL 分频路径（FSBL `sys_switch_all_to_pll()` 将 BYPASS 寄存器清 0；FPLL 1500MHz /12 = 125MHz、/125 = 12MHz），写 1 会旁路到 25MHz 晶振导致 PHY 缺时钟；
 - 复位：`RST_USB = 11`（bank0 bit11）、`RST_COMBO_PHY0 = 58`（bank1 bit26）。Linux `reset-simple.c` 对 `sophgo,cv1800b-reset` 使用 `reset_simple_active_low`，因此**写 0 断言、写 1 释放**（vendor `reset_c906l()` 也是先清 0 再置 1）；初始化时先清 0 断言约 1ms，再置 1 释放；
-- DWC2 初始化补全：脉冲 `DCTL.PWRONPRGDONE`（置 1 约 10us 后清 0）；`DCTL.SFTDISCON` 保持到全局 NAK 清除后再延时 ≥3ms 才释放；EP2 激活/切换 alt 时用 `SETD0PID` 重置数据 toggle；bulk IN 数据长度为 `bulk_mps` 整数倍时追加 ZLP；NCM 通知端点（EP1 0x81，MPS 16，bInterval 高速 9 / 全速 32）在主机选用数据接口 alt 1 后依次发送 `USB_CDC_NOTIFY_SPEED_CHANGE` 与 `USB_CDC_NOTIFY_NETWORK_CONNECTION`（wValue=1）——Linux `cdc_ncm` 的 `FLAG_LINK_INTR` 依赖它把 `usb0` carrier 置为 UP，否则无法自动 DHCP。
+- DWC2 初始化补全：脉冲 `DCTL.PWRONPRGDONE`（置 1 约 10us 后清 0）；`DCTL.SFTDISCON` 保持到全局 NAK 清除后再延时 ≥3ms 才释放；EP2 激活/切换 alt 时用 `SETD0PID` 重置数据 toggle；bulk IN 数据长度为 `bulk_mps` 整数倍时追加 ZLP；NCM 通知端点（EP1 0x81，MPS 16，bInterval 高速 9 / 全速 32）从 `SET_CONFIGURATION` 起就发送 `USB_CDC_NOTIFY_SPEED_CHANGE` 与 `USB_CDC_NOTIFY_NETWORK_CONNECTION`（wValue=1）并在主机仍处于 alt 0 时周期性重发，主机切到数据接口 alt 1 后再发送一对通知——这样既覆盖 Linux `cdc_ncm` 的 `FLAG_LINK_INTR` 载波需求，也覆盖 macOS 等待链路通知才选择 alt 1 的行为。
+- NCM 描述符/身份：设备 `bDeviceClass=0xEF/0x02/0x01`，`idVendor=0x0525`；NCM `idProduct=0xA4A1`，RNDIS `idProduct=0xA4A2`；`bmNetworkCapabilities=0x01`（`ETH_FILTER`，不支持 CRC 模式）；Ethernet 功能描述符 `iMACAddress` 字符串为主机侧地址 `02524E445302`，板端协议栈地址为 `02524E445301`（两者不可相同）。标准 `SET_INTERFACE` 使用 `bRequest=0x0B` 处理，`GET_INTERFACE` 使用 `0x0A`。
 
 依据：主线 Linux `cv180x.dtsi`（CV1800B/SG2000 共用）、`phy-cv1800-usb2.c`、`clk-cv1800.c`、`reset-simple.c`、`include/dt-bindings/{clock,reset}/sophgo,cv1800.h`；官方 V1/V2 DTB 中 `usb@04340000` 互相兼容。固件/驱动版本差异：vendor DTB 的 `usb` 节点额外列出 `0x03006000`（长度 `0x58`）寄存器区，vendor U-Boot 在 `usb_utmi_rst` 标志置位时才会访问 `0x03006014`；主线 Linux 驱动与我们的驱动目前只使用 `syscon+0x48`、时钟门控与复位，不访问该区。若实机枚举失败，可把检查 `0x03006014`（UTMI reset 相关）作为排查项（未验证，勿盲写）。
 
@@ -136,17 +142,26 @@ ssh root@192.168.42.1      # root / milkv
 
 若主机未自动获取地址，可手动设置主机 USB 网卡为 `192.168.42.100/24`（无网关）再连接。
 
-## 6. 待硬件验证清单
+## 6. 实机验证结果与回归清单
 
-1. **官方启动流程**：用 V1.1.4 或 V2.0.1 官方 Duo 64M 镜像 + 替换 `boot.sd`；串口日志确认 U-Boot `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并成功加载/解压 `kernel-1`、FDT。
-2. **内存边界**：`kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 因内核略大为 `13494 pages claimed`）；确认未影响第二颗 C906L/RTOS（若板上有运行 RTOS，应仍正常）；运行 `free` 查看约 52 MiB 总量/空闲变化。
-3. **UART0 控制台**：pin16/17/18 115200 8N1；若乱码检查 `reg-shift=2` 与 FSBL 配置。
-4. **定时器/SBI**：`uptime`、`sleep 1`、`top` 更新正常；SBI TIME EID `0x54494D45` 与 `rdtime` 正常（vendor OpenSBI 支持）。
-5. **DWC2 核心**：串口出现 `DWC2 core id 4f54xxxx` 与 `DWC2 NCM gadget initialized`；若 core id 为 `0`/`0xffffffff`，检查时钟门控/复位/PHY（`phyClockResetInit()`）。
-6. **USB 枚举（NCM 默认）**：主机 `dmesg`/`lsusb -v` 看到 `0525:a4a2` 且 `cdc_ncm`/`cdc_ether` 绑定；`SET_INTERFACE(1,1)` 后 bulk 端点启用并收到 EP1 `SPEED_CHANGE` + `NETWORK_CONNECTION(wValue=1)`（主机 `ip link` carrier UP/`LOWER_UP`）；`GET_NTB_PARAMETERS` 等控制请求有响应；bulk IN 整数倍 MPS 时应以 ZLP 结束。
-7. **DHCP + 通信**：主机自动获取 `192.168.42.x`；`ping 192.168.42.1` 通；`ssh root@192.168.42.1`（密码 `milkv`）成功；`top`/`ps`/`free`/`df` 正常；`ping` 触发 EP2 OUT→`ncm.parse`→ICMP→`ncm.wrapFrame`→EP2 IN。
-8. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建并覆盖 `boot.sd`，验证主机绑定 `rndis_host`、`INITIALIZE`/`SET` 控制请求、DHCP/ping/SSH。
-9. **异常排查参考**：若主机枚举到设备但无网络数据，抓包（`tcpdump -i usb0 -n`）确认 DHCP/ARP；检查 NTB16 解析、批量端点 MPS/FIFO；可按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志。
+### 6.1 已实机验证（2026-12-26，Milk-V Duo 64M + macOS 26.4 主机）
+
+- [x] 官方基础镜像卡替换 `boot.sd` 后，stock U-Boot FIT 启动（V1 配置路径），内核与用户态运行；蓝灯约 1 Hz 心跳。
+- [x] DWC2 USB 高速（480 Mbps）枚举：`vela NCM`，`idVendor=0x0525`、`idProduct=0xA4A1`、`bConfigurationValue=1`、`bDeviceClass=0xEF/0x02/0x01`。
+- [x] macOS `AppleUSBNCMControl` / `AppleUSBNCMData` 绑定；标准 `SET_INTERFACE(1,1)` 成功（历史 bug 已修复）；`IOUSBHostInterface@1` 处于 `bAlternateSetting=1, bNumEndpoints=2`；`IOLinkStatus=3` 且 `status: active`。
+- [x] EP1 `SPEED_CHANGE` + `NETWORK_CONNECTION(wValue=1)` 通知，`CDC-NCM` DHCP 服务器自动分配 `192.168.42.x`（实测 macOS 获得 `192.168.42.101`）；主机与板端 MAC 分离（主机 `02:52:4e:44:53:02`，板端 `02:52:4e:44:53:01`）。
+- [x] `ssh root@192.168.42.1`（密码 `milkv`）登录并执行 shell 命令；pty 输出 CRLF 修复由 `user/sshlib.zig` 单测与 QEMU 端到端测试覆盖（v1.0.0 实机镜像包含该构建）。
+- [x] 过程中修复并回归：T-Head 叶子 PTE 属性位屏蔽（`paFromPte`/`pteFromPa`）解决首次用户态 `exec` 时物理页地址带高位导致的 panic；`SET_INTERFACE` 使用 `bRequest 0x0B` 解决 macOS 数据接口长期停留在 alt 0；`wMaxSegmentSize=1514`；可选 NCM 请求（multicast/network address）不再 STALL。
+
+### 6.2 尚未实机验证 / 建议继续检查
+
+1. **官方 V2.0.1 基础卡**：`boot.sd` 内含 V2 配置 `config-cv1800b_milkv_duo_musl_riscv64_sd` 与 `tools/duo64-v2.dtb`，已通过 FIT/DTB/LZMA 校验，但未在 V2 官方卡的实机上单独启动验证。
+2. **UART0 控制台**：pin16/17/18 115200 8N1；本次未接串口验证。
+3. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建产物已编译和单测，未做主机实机枚举与数据链路测试。
+4. **Linux/Windows 主机**：本次只验证 macOS 原生 NCM；Linux `cdc_ncm`/Windows 10+ 内置 NCM 未在本次实机覆盖。
+5. **内存边界观测**：`kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。
+6. **USB 热插拔/重枚举**：插入后枚举正常；反复拔插下的 `USBRST` 状态复位仍需更多回归。
+7. **RNDIS/其他接口**：若发现异常，按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志，并在 Issue 中附主机系统、USB 描述符与抓包信息。
 
 ## 7. 调试与 QEMU 替代验证
 
@@ -164,5 +179,5 @@ ssh root@192.168.42.1      # root / milkv
 - 根文件系统在 RAM 中，重启丢失；无 SDHCI 驱动，不挂载官方 p2 rootfs。
 - 仅使用主 C906 核与 UART0/DWC2；不管理/不启动第二颗 C906L、8051、TPU、摄像头、网口 PHY 等外设。
 - 64M 机型内存较小：内嵌 4 MiB ramfs + 内核约 9 MiB，剩余约 52 MiB 物理页；不适合运行大量进程/大文件缓存。
-- DWC2/NCM/RNDIS、CV1800B USB PHY/时钟/复位、UART0 与 stock U-Boot 启动均**未在真实硬件验证**；首次启动请严格按第 6 节检查。
-- SSH 安全边界（固定演示主机密钥、公开默认密码 `milkv`、无硬件熵源、单连接串行等）见 [SECURITY.md](../SECURITY.md)，本系统仅用于教学/实验与可信网络调试。
+- 已实机验证启动、LED 心跳、DWC2 CDC-NCM 枚举、NCM 控制/通知、DHCP、SSH 登录（macOS 主机）；串口 UART0、RNDIS、Linux/Windows 主机、V2 官方基础卡与 Duo 256M 尚未实机验证，首次使用请按第 6 节检查。
+- SSH 安全边界（固定演示主机密钥、公开默认密码 `milkv`、无硬件熵源、单连接串行等）见 [SECURITY.md](../SECURITY.md)，本系统仅用于教学/实验与可信网络调试；不要暴露到不可信网络。

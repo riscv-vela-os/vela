@@ -19,6 +19,24 @@
 
 ---
 
+## 发布版下载与烧录（v1.0.0）
+
+预构建镜像发布在 [GitHub Releases](https://github.com/riscv-vela-os/vela/releases)。**完整的校验、烧录、首次连接与故障排查说明见 [docs/FLASHING.md](docs/FLASHING.md)**。
+
+| 开发板 | SoC | 整卡镜像（推荐，解压后写入 microSD） | 仅更新 `boot.sd` |
+|---|---|---|---|
+| Milk-V Duo 64M | CV1800B | `vela-duo64-v1.0.0.img.zip` | `vela-duo64-v1.0.0-boot.sd` |
+| Milk-V Duo 256M | SG2002 | `vela-duo256m-v1.0.0.img.zip` | `vela-duo256m-v1.0.0-boot.sd` |
+
+- 整卡镜像基于官方镜像（Duo 64M：`milkv-duo-sd-v1.1.4.img`；Duo 256M：`milkv-duo256m-musl-riscv64-sd_v2.0.1.img`），仅替换启动分区中的 `boot.sd`，保留官方 `fip.bin`。
+- 下载 `SHA256SUMS` 后先校验再烧录：`sha256sum -c SHA256SUMS`（macOS：`shasum -a 256 -c SHA256SUMS`）。
+- **Duo 64M 与 Duo 256M 镜像不可混用**；Duo 256M 必须保持 pin 35 断开以 RISC-V 核启动。
+- 启动后主机通过 USB CDC-NCM 获得 `192.168.42.x`，板端地址 `192.168.42.1`，默认登录 `ssh root@192.168.42.1`，密码 `milkv`。
+- **安全警告**：镜像含公开默认密码、固定演示 SSH 主机密钥且无硬件 RNG，仅适用于可信 USB 直连的教学/调试；不要将 USB 网卡桥接到局域网/公网，详见 [docs/FLASHING.md](docs/FLASHING.md) 与 [SECURITY.md](SECURITY.md)。
+- **验证状态**：Duo 64M 的启动、LED 心跳、CDC-NCM、DHCP 与 SSH 登录已在实机（macOS 主机）验证；Duo 256M 尚未实机验证（共享代码与构建产物已做 FIT/LZMA/DTB/整卡镜像校验）。
+
+---
+
 ## 1. 快速开始（QEMU，已完整验证）
 
 ### 依赖
@@ -200,18 +218,23 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 # 生成 boot.sd 与 boot-rndis.sd；将 boot-rndis.sd 重命名为 boot.sd 覆盖使用
 ```
 
-- **NCM 模式**：描述符按 Linux `f_ncm`：IAD `02/0D/00`，控制接口 `02/0D/00` + Header/Union/Ethernet/NCM 功能描述符，数据接口 altsetting 0/1（Bulk IN 0x82 / Bulk OUT 0x02，高速 512 / 全速 64 字节），中断通知端点 0x81（16 字节；32ms，bInterval HS=9/FS=32）；数据路径为 NTB16、无 CRC、单帧/次；支持 `GET_NTB_PARAMETERS`、`GET/SET_NTB_FORMAT`、`GET/SET_NTB_INPUT_SIZE`、`GET_MAX_DATAGRAM_SIZE`、`SET_ETHERNET_PACKET_FILTER` 等控制请求。切换数据接口 alt 1 后通过 EP1 发送 `SPEED_CHANGE` 与 `NETWORK_CONNECTION(wValue=1)` 使 Linux `cdc_ncm` carrier UP；bulk IN 长度为 MPS 整数倍时追加 ZLP，配置/切 alt 时重置 D0PID。
-- **RNDIS 模式**：CDC-ACM/RNDIS 描述符与 RNDIS 1.0 控制/数据协议（`0525:A4A2`），同样使用 `192.168.42.1` + DHCP 服务器。Windows 可能需要按官方文档安装 RNDIS 驱动；Linux 由 `rndis_host` 自动绑定。
+- **NCM 模式（默认，VID:PID `0525:A4A1`）**：描述符按 Linux `f_ncm`：IAD `02/0D/00`，控制接口 `02/0D/00` + Header/Union/Ethernet/NCM 功能描述符，数据接口 altsetting 0/1（Bulk IN 0x82 / Bulk OUT 0x02，高速 512 / 全速 64 字节），中断通知端点 0x81（16 字节；32ms，bInterval HS=9/FS=32）；数据路径为 NTB16、无 CRC、单帧/次；支持 `GET_NTB_PARAMETERS`、`GET/SET_NTB_FORMAT`、`GET/SET_NTB_INPUT_SIZE`、`GET_MAX_DATAGRAM_SIZE`、`GET_NET_ADDRESS`、`SET_ETHERNET_PACKET_FILTER` 等控制请求。NCM 能力位为 `ETH_FILTER`（不声明 CRC_MODE），`iMACAddress` 使用与板端不同的主机侧 MAC `02:52:4e:44:53:02`（板端 `02:52:4e:44:53:01`）。标准 `SET_INTERFACE`（bRequest `0x0B`）切到数据接口 alt 1 后启用 bulk 端点并通过 EP1 发送 `SPEED_CHANGE` 与 `NETWORK_CONNECTION(wValue=1)`；在配置完成后与 alt 0 期间也会周期性重发通知，避免 macOS 等待通知才能切 alt 1 的死锁。bulk IN 长度为 MPS 整数倍时追加 ZLP，配置/切 alt 时重置 D0PID。
+- **RNDIS 模式（可选，VID:PID `0525:A4A2`）**：CDC-ACM/RNDIS 描述符与 RNDIS 1.0 控制/数据协议，同样使用 `192.168.42.1` + DHCP 服务器。Windows 可能需要按官方文档安装 RNDIS 驱动；Linux 由 `rndis_host` 自动绑定。
 - 两种模式都使用板端固定 IP `192.168.42.1/24`（官方 `usb-ncm.sh`/`usb-rndis.sh` 的 `ifconfig usb0 192.168.42.1`），不使用早期固件的 `.129` 静态地址；主机通过内核 DHCP 服务自动获取 `.2–.242`。
 
 ### 2.6 硬件验证状态（重要）
 
-> 开发环境**没有物理 Milk-V Duo（64M / 256M）板卡**。以下部分已完成代码实现、编译、协议单元测试与 FIT 结构校验，但**尚未在真实硬件上验证**：
-> - **Duo 64M（CV1800B）**：64 MiB 内存布局（`phy_stop=0x83f40000`）、DWC2 USB PHY/时钟/复位与 CDC-NCM/RNDIS 枚举与数据吞吐、DW-APB UART0、stock U-Boot 加载双配置 `boot.sd` 的实际启动过程
-> - **Duo 256M（SG2002）**：DWC2 gadget 寄存器级驱动、CDC-NCM/RNDIS 真实主机枚举与吞吐、DW-APB UART0、stock U-Boot `sdboot` 实际启动
-> - 真实主机上的 DHCP 自动获取地址与 SSH 登录（QEMU slirp 只验证到收到 DISCOVER 并生成 OFFER，不回传广播回复）
+> **Milk-V Duo 64M（CV1800B）——已实机验证（2026-12-26）**：
+> - stock U-Boot FIT 启动（`config-cv1800b_milkv_duo_sd`）、内核/S-mode/定时器/GPIO 蓝灯约 1 Hz 心跳运行；
+> - DWC2 USB 高速枚举、macOS 原生 AppleUSBNCM 驱动绑定、`SET_INTERFACE` 切到 alt 1、NCM 通知/控制请求/DHCP 自动获取地址（macOS 得到 `192.168.42.101`）、SSH `root@192.168.42.1`（密码 `milkv`）登录与命令执行均已验证；
+> - 最新 pty 输出 CRLF 修复由单元测试与 QEMU 端到端测试覆盖（v1.0.0 实机镜像已包含该构建）。
+> - 本次实机验证覆盖 macOS 主机与默认 NCM；**串口、Linux/Windows 主机、RNDIS 模式未在本次实机验证中覆盖**。
 >
-> 已通过 QEMU 验证的是共享软件路径：`qemu-ramdisk`（OpenSBI S-mode + SBI 定时器 + 轮询控制台 + 内嵌 ramdisk + virtio-net + SSH + 新命令/Shell）、DHCP/NCM/RNDIS 单元测试、SSH 协议主机测试；FIT 结构已用 U-Boot `dumpimage -l` 与解包内核/DTB 逐字节比对验证（Duo 64M 两个配置均可解析）。首次硬件启动请按 [docs/DUO64.md](docs/DUO64.md)、[docs/DUO256.md](docs/DUO256.md) 与 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md) 的清单逐项排查。
+> **Milk-V Duo 256M（SG2002）——尚未实机验证**：
+> - 与 Duo 64M 共用内核、DWC2/USB-NCM、DHCP 与 SSH 实现；构建产物已通过 FIT/LZMA/DTB 与整卡镜像结构校验，但 DWC2 寄存器路径、SG2002 UART0 与官方 SDK v2 U-Boot 实际启动仍需在真实 Duo 256M 上确认；
+> - 首次在 256M 上使用请保留官方原卡/原 `boot.sd` 以便恢复，并按 [docs/DUO256.md](docs/DUO256.md) 排查。
+>
+> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net、SSH exec/pty/错误密码限制/重连）；NCM/RNDIS/DHCP 单元测试、`sshlib` PTY 单测与 `ssh-host-test` 通过。
 
 ---
 
@@ -222,8 +245,8 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 | `qemu`（默认） | QEMU M-mode `-bios none` | PLIC + 16550 中断 | virtio-blk | virtio-net（MMIO v2） | 最快回归测试；已通过全部脚本测试 |
 | `qemu-sbi` | OpenSBI → S-mode 0x80200000 | 10 ms 轮询 16550 | virtio-blk（轮询） | virtio-net | 验证 S-mode / SBI 定时器 / 轮询路径；已测试 |
 | `qemu-ramdisk` | OpenSBI → S-mode 0x80200000 | 同 `qemu-sbi` | **内嵌 fs.img** | virtio-net | 与 Duo 最接近的软件路径；已测试 |
-| `duo64` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo（CV1800B，64 MiB）；**仅编译 + 协议单测 + FIT 校验，需硬件验证** |
-| `duo256` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo 256M（SG2002）；**仅编译 + 协议单测 + FIT 校验，需硬件验证** |
+| `duo64` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo（CV1800B，64 MiB）；**已实机验证 NCM/DHCP/SSH（macOS）；串口/RNDIS 未实机验证** |
+| `duo256` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 fs.img | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo 256M（SG2002）；**编译 + 协议单测 + FIT/镜像校验，尚未实机验证** |
 
 常用构建选项：
 
@@ -283,7 +306,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
   - 认证：`password`，用户 `root`，默认密码 `milkv`（与官方 Milk-V 镜像一致）；密码与用户名使用常量时间比较，单连接失败 6 次后发送 `SSH_MSG_DISCONNECT` 并关闭连接
 - 支持：
   - `ssh root@host 'command'`（`exec`，通过 `sh -c` 执行）
-  - 交互式 `ssh root@host`（`pty-req` + `shell`，简单行编辑/回显；`exit` 或 Ctrl-D 退出）
+  - 交互式 `ssh root@host`（`pty-req` + `shell`，简单行编辑/回显；`exit` 或 Ctrl-D 退出）；pty 输出会像真实 tty 一样把裸 `\n` 转成 `\r\n`（ONLCR 效果），终端换行不再错位；非 pty `exec` 输出仍为 `\n`
   - 通道窗口流控、顺序重连（每次连接 `reset()` 清除状态）
 - 强化：`sshd` 以 Zig `ReleaseSafe` 编译（保留数组/切片边界检查，并剥离调试符号）；密码与 MAC 校验使用常量时间比较；单连接最多 6 次认证失败后断开。
 - 限制：`sshd` 单连接串行（空闲会话会阻塞后续连接）；无 `scp/sftp`/端口转发/X11/agent；不支持 rekey；pty 仅支持可见 ASCII、退格、Ctrl-C 清行、Ctrl-D 关闭 stdin；主机密钥固定公开。
@@ -362,16 +385,17 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 在开发环境（Zig `0.17.0-dev.1099`、QEMU 8.2.2、OpenSBI generic `fw_dynamic.bin`、OpenSSH 9.6p1、Linux aarch64 主机）上运行过：
 
-- `tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过，覆盖 SSH exec / pty / 连续连接 / 常用命令 / shell 内建 / 错误密码拒绝（单连接 6 次失败触发 `SSH_MSG_DISCONNECT`）与失败后正常重连
+- `tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过，覆盖 SSH exec / pty / 连续连接 / 常用命令 / shell 内建 / 错误密码拒绝（单连接 6 次失败触发 `SSH_MSG_DISCONNECT`）与失败后正常重连；pty 测试额外校验 `ls` 输出以 CRLF 结束
 - `PLATFORM=qemu-sbi tools/test-qemu.sh`、`PLATFORM=qemu-ramdisk tools/test-qemu.sh`（Debug 与 ReleaseSafe）：通过
 - xv6 `usertests`（ReleaseSafe，完整运行含慢速测试）：**ALL TESTS PASSED**
-- `zig test kernel/net/rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/dhcp.zig`：全部通过
+- `zig test kernel/net/rndis.zig`、`kernel/net/ncm.zig`、`kernel/net/dhcp.zig`、`user/sshlib.zig`：全部通过
 - `zig build ssh-host-test` + OpenSSH 客户端：通过（含错误密码限制与失败后重连）
 - `zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe`：`zig-out/duo256/boot.sd`（约 175 KiB FIT，内嵌 LZMA 内核约 153 KiB）与 `Image`（约 8.9 MB）；`dumpimage -l` 验证 FIT、默认配置 `config-sg2002_milkv_duo256m_musl_riscv64_sd`、哈希，解包 LZMA 解压结果与 `Image`、DTB 与 `tools/duo256m.dtb` 逐字节一致；NCM（默认）与 `-Dduo-usb-net=rndis` 构建均通过
 - `zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`：`zig-out/duo64/boot.sd`（约 194 KiB FIT，内嵌 LZMA 内核约 153 KiB，外加 V1/V2 两份官方 DTB）与 `Image`（约 8.9 MB）；`dumpimage -l` 验证 FIT 含 `config-cv1800b_milkv_duo_sd`（默认）与 `config-cv1800b_milkv_duo_musl_riscv64_sd` 两个配置，LZMA 解压与 `Image`、`fdt-1`/`fdt-2` 与官方 DTB 逐字节一致；NCM（默认）与 `-Dduo-usb-net=rndis` 构建均通过；默认 NCM 的 ELF `end=0x80a88330`（RNDIS 为 `0x80a89738`）位于 `phy_stop=0x83f40000` 之下，初始可管理 13,495 页（约 52.7 MiB；RNDIS 为 13,494 页）
-- `duo64`/`duo256` 共享同一网络、DHCP、NCM/RNDIS 与 SSH 实现，均含默认 NCM + DHCP 与可选 RNDIS（硬件实机通信尚未验证）
-- DHCP：单元测试通过；QEMU slirp `hostfwd udp` 调试日志确认内核收到 300 字节 DISCOVER 并生成 300 字节 OFFER（slirp 不回传广播回复，真实主机链路待硬件验证）
-- Duo / Duo 256M 实机：尚未验证（见 2.6、`docs/DUO64.md`、`docs/DUO256.md` 与 `docs/OFFICIAL_COMPLIANCE.md`）
+- `duo64`/`duo256` 共享同一网络、DHCP、NCM/RNDIS 与 SSH 实现，均含默认 NCM + DHCP 与可选 RNDIS
+- **Duo 64M 实机（2026-12-26）**：FIT 启动、LED 心跳、macOS CDC-NCM 枚举（`0525:a4a1`）、数据接口 alt 1、NCM 通知、DHCP 自动获取地址（`192.168.42.101`）、SSH 登录/命令执行通过
+- **Duo 256M 实机**：尚未验证（见 2.6、`docs/DUO256.md` 与 `docs/OFFICIAL_COMPLIANCE.md`）；共享代码与构建产物校验通过
+- 发布镜像与校验和见 [GitHub Releases](https://github.com/riscv-vela-os/vela/releases) 与 [docs/FLASHING.md](docs/FLASHING.md)
 
 ---
 
