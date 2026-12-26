@@ -104,6 +104,11 @@ echo "== test 2: interactive pty request + exit builtin =="
 out="$(printf 'echo PTY_LINE_OK\nls | grep sshd\nexit\n' | run_ssh -tt root@127.0.0.1)"
 echo "$out" | grep -q 'PTY_LINE_OK'
 echo "$out" | grep -q 'sshd'
+# Shell output lines must end in CRLF in pty mode so terminals return to the
+# left margin instead of staircasing.  The echoed input line is "ls | grep
+# sshd", so the padded `ls` row with inode/size ending in CR proves command
+# output (not just input echo) was translated.
+printf '%s' "$out" | grep -q $'sshd  *2 [0-9][0-9]* [0-9][0-9]*\r$'
 echo "   pty OK"
 
 sleep 0.5

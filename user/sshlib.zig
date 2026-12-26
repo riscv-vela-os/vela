@@ -54,6 +54,79 @@ const msg_channel_open_confirmation = 91;
 const msg_channel_open_failure = 92;
 const msg_channel_window_adjust = 93;
 const msg_channel_data = 94;
+
+/// Expand bare LF bytes to CRLF for pty output (the equivalent of the kernel
+/// tty ONLCR flag).  The shell writes to a pipe here, not a real tty, so it
+/// emits only "\n"; without "\r" the remote terminal advances down a column
+/// without returning to the left margin, producing staircase output.  Runs
+/// in place from the end so callers can pass the read buffer directly; at
+/// most 2x expansion.  Existing CRLF sequences are left intact, including a
+/// CR at the end of the previous chunk.
+fn expandPtyNewlines(buf: []u8, n: usize, prev_cr: *bool) usize {
+    var extra: usize = 0;
+    var last_cr = prev_cr.*;
+    for (buf[0..n]) |c| {
+        if (c == '\n' and !last_cr) extra += 1;
+        last_cr = c == '\r';
+    }
+    if (extra == 0) {
+        prev_cr.* = last_cr;
+        return n;
+    }
+    var src = n;
+    var dst = n + extra;
+    while (src > 0) {
+        src -= 1;
+        const c = buf[src];
+        if (c == '\n') {
+            const before_cr = if (src == 0) prev_cr.* else buf[src - 1] == '\r';
+            if (!before_cr) {
+                dst -= 1;
+                buf[dst] = '\n';
+                dst -= 1;
+                buf[dst] = '\r';
+                continue;
+            }
+        }
+        dst -= 1;
+        buf[dst] = c;
+    }
+    prev_cr.* = last_cr;
+    return n + extra;
+}
+
+test "pty output expands bare LF to CRLF" {
+    var prev = false;
+    var a: [32]u8 = undefined;
+    @memcpy(a[0..4], "a\nb\n");
+    const n1 = expandPtyNewlines(&a, 4, &prev);
+    try std.testing.expectEqualStrings("a\r\nb\r\n", a[0..n1]);
+    try std.testing.expect(!prev);
+
+    // Existing CRLF must not be doubled.
+    var b: [32]u8 = undefined;
+    @memcpy(b[0..6], "a\r\nb\r\n");
+    const n2 = expandPtyNewlines(&b, 6, &prev);
+    try std.testing.expectEqualStrings("a\r\nb\r\n", b[0..n2]);
+    try std.testing.expect(!prev);
+
+    // A CR at the end of one read pairs with a leading LF in the next.
+    var c: [32]u8 = undefined;
+    @memcpy(c[0..2], "x\r");
+    const n3 = expandPtyNewlines(&c, 2, &prev);
+    try std.testing.expectEqualStrings("x\r", c[0..n3]);
+    try std.testing.expect(prev);
+    @memcpy(c[0..3], "\ny\n");
+    const n4 = expandPtyNewlines(&c, 3, &prev);
+    try std.testing.expectEqualStrings("\ny\r\n", c[0..n4]);
+    try std.testing.expect(!prev);
+
+    // Consecutive bare LFs each get a CR.
+    var d: [16]u8 = undefined;
+    @memcpy(d[0..2], "\n\n");
+    const n5 = expandPtyNewlines(&d, 2, &prev);
+    try std.testing.expectEqualStrings("\r\n\r\n", d[0..n5]);
+}
 const msg_channel_eof = 96;
 const msg_channel_close = 97;
 const msg_channel_request = 98;
@@ -340,6 +413,9 @@ pub fn Server(comptime Sys: type) type {
         // Line discipline for pty sessions.
         line_buf: [1024]u8 = undefined,
         line_len: usize = 0,
+        // Last byte written to the pty output stream was '\r' (so a leading
+        // '\n' in the next shell read is already part of CRLF).
+        pty_prev_cr: bool = false,
 
         random_counter: u64 = 0,
 
@@ -775,6 +851,7 @@ pub fn Server(comptime Sys: type) type {
             self.shell_started = true;
             self.shell_done = false;
             self.line_len = 0;
+            self.pty_prev_cr = false;
             self.out_off = 0;
             self.out_len = 0;
         }
@@ -1098,6 +1175,7 @@ pub fn Server(comptime Sys: type) type {
             self.out_off = 0;
             self.out_len = 0;
             self.line_len = 0;
+            self.pty_prev_cr = false;
         }
 
         /// Run one SSH connection to completion.  Returns when the client
@@ -1137,14 +1215,18 @@ pub fn Server(comptime Sys: type) type {
 
                 if (mask & 2 != 0) {
                     // Only read shell output when no pending bytes are waiting
-                    // for remote window space.
+                    // for remote window space.  In pty mode reserve half the
+                    // buffer for LF -> CRLF expansion.
                     if (self.out_off == self.out_len) {
-                        const n = Sys.shellRead(&self.shell, self.out_buf[0..]) catch 0;
+                        const max_read = if (self.pty) self.out_buf.len / 2 else self.out_buf.len;
+                        const n = Sys.shellRead(&self.shell, self.out_buf[0..max_read]) catch 0;
                         if (n == 0) {
                             self.finishShell() catch {};
                         } else {
+                            var len = n;
+                            if (self.pty) len = expandPtyNewlines(&self.out_buf, n, &self.pty_prev_cr);
                             self.out_off = 0;
-                            self.out_len = n;
+                            self.out_len = len;
                             self.flushOutput() catch {};
                         }
                     }
