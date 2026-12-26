@@ -1,6 +1,8 @@
 # Vela：面向 Milk-V Duo / Duo 256M 的 RISC-V 操作系统
 
 > 代码仓库：<https://github.com/riscv-vela-os/vela> · 安全说明：[SECURITY.md](SECURITY.md)
+>
+> 同组织生态工具：<https://github.com/riscv-vela-os/vela-top>（Zig btop 风格监控器）· <https://github.com/riscv-vela-os/vela-ed>（Zig Vim 风格模态编辑器）
 
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
