@@ -63,7 +63,7 @@ ASKPASS_WRONG="$TMPDIR_TEST/askpass-wrong.sh"
 cleanup() {
   local rc=$?
   if [[ $rc -ne 0 && -n "${LOG:-}" && -f "$LOG" ]]; then cp "$LOG" /tmp/vela-test-fail.log 2>/dev/null || true; fi
-  for p in "${LFWD_PID:-}" "${RFWD_PID:-}" "${ECHO_PID:-}"; do
+  for p in "${LFWD_PID:-}" "${RFWD_PID:-}" "${ECHO_PID:-}" "${CONC_PID:-}"; do
     if [[ -n "$p" ]]; then kill "$p" 2>/dev/null || true; fi
   done
   if [[ -n "${QPID:-}" ]]; then kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true; fi
@@ -130,6 +130,22 @@ echo "== test 3: sequential second connection =="
 out="$(run_ssh root@127.0.0.1 'echo SECOND_CONN_OK')"
 echo "$out" | grep -q 'SECOND_CONN_OK'
 echo "   second connection OK"
+
+sleep 1.0
+sleep 1.0
+echo "== test 3b: concurrent sessions (prefork sshd workers) =="
+DISPLAY=:0 SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force \
+  setsid -w timeout 20 ssh "${SSH_OPTS[@]}" root@127.0.0.1 'echo CONC1_STARTED; sleep 3' >"$TMPDIR_TEST/conc1.out" 2>&1 &
+CONC_PID=$!
+for _ in $(seq 1 50); do grep -q 'CONC1_STARTED' "$TMPDIR_TEST/conc1.out" 2>/dev/null && break; sleep 0.1; done
+grep -q 'CONC1_STARTED' "$TMPDIR_TEST/conc1.out"
+out="$(run_ssh root@127.0.0.1 'echo CONCURRENT_SECOND_OK')"
+echo "$out" | grep -q 'CONCURRENT_SECOND_OK'
+out="$(run_ssh root@127.0.0.1 'echo CONCURRENT_THIRD_OK')"
+echo "$out" | grep -q 'CONCURRENT_THIRD_OK'
+wait "$CONC_PID" || true
+CONC_PID=""
+echo "   concurrent sessions OK"
 
 sleep 1.0
 echo "== test 4: common commands =="

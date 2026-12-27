@@ -599,12 +599,69 @@ const Xv6Sys = struct {
 
 var server: sshlib.Server(Xv6Sys) = undefined;
 
+/// Number of persistent connection-worker processes.  A bounded prefork pool
+/// gives concurrent SSH connections without risking unbounded process/memory
+/// growth from idle or malicious clients.  Each worker owns one server state
+/// (separate address space after fork) and handles one connection at a time.
+const worker_count: usize = 6;
+const listen_backlog: i32 = 8;
+
 fn serveConnection(conn: i32) void {
     server.run(conn, sshd_password);
     sysClose(conn);
     while (true) {
         const r = sysWait(0);
         if (r <= 0) break;
+    }
+}
+
+fn workerLoop(listener: i32) noreturn {
+    while (true) {
+        const conn = sysAccept(listener);
+        if (conn < 0) {
+            sysSleep(1);
+            continue;
+        }
+        serveConnection(@intCast(conn));
+    }
+}
+
+fn spawnWorker(listener: i32) bool {
+    const pid = sysFork();
+    if (pid < 0) return false;
+    if (pid == 0) workerLoop(listener);
+    return true;
+}
+
+/// Supervisor: owns the listening socket and keeps exactly `worker_count`
+/// worker processes alive.  If a worker crashes/exits, it is reaped here and
+/// replaced immediately so a malformed session cannot take down the daemon.
+/// Workers share the listener (one kernel socket with refcounted File) and
+/// race safely in the kernel accept queue; each accepted connection gets its
+/// own worker and independent Server state.
+fn supervisorLoop(listener: i32) noreturn {
+    var started: usize = 0;
+    while (started < worker_count) {
+        if (spawnWorker(listener)) {
+            started += 1;
+        } else {
+            Xv6Sys.log("sshd: fork worker failed; retrying", .{});
+            sysSleep(10);
+        }
+    }
+    Xv6Sys.log("sshd: listening on port 22 (user root, password auth)", .{});
+
+    while (true) {
+        const r = sysWait(0);
+        if (r > 0) {
+            Xv6Sys.log("sshd: worker {d} exited; restarting", .{r});
+        } else {
+            sysSleep(1);
+        }
+        while (!spawnWorker(listener)) {
+            Xv6Sys.log("sshd: fork replacement worker failed; retrying", .{});
+            sysSleep(10);
+        }
     }
 }
 
@@ -621,18 +678,9 @@ pub export fn main(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
         Xv6Sys.log("sshd: bind(22) failed", .{});
         sysExit(1);
     }
-    if (sysListen(@intCast(listener), 4) < 0) {
+    if (sysListen(@intCast(listener), listen_backlog) < 0) {
         Xv6Sys.log("sshd: listen() failed", .{});
         sysExit(1);
     }
-    Xv6Sys.log("sshd: listening on port 22 (user root, password auth)", .{});
-
-    while (true) {
-        const conn = sysAccept(@intCast(listener));
-        if (conn < 0) {
-            sysSleep(1);
-            continue;
-        }
-        serveConnection(@intCast(conn));
-    }
+    supervisorLoop(@intCast(listener));
 }

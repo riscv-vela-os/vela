@@ -1,8 +1,8 @@
 pub const n_proc = 64; // maximum number of processes
 pub const n_cpu = 8; // maximum number of CPUs
-pub const n_ofile = 16; // open files per process
-pub const n_file = 100; // open files per system
-pub const n_inode = 50; // maximum number of active i-nodes
+pub const n_ofile = 24; // open files per process
+pub const n_file = 160; // open files per system
+pub const n_inode = 128; // maximum number of active i-nodes
 pub const n_dev = 10; // maximum major device number
 pub const root_dev = 1; // device number of file system root disk
 pub const max_arg = 32; // max exec arguments

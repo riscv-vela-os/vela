@@ -122,7 +122,7 @@ Windows 下如不用 Etcher/Rufus，也可用 Win32DiskImager 选择解压后的
 
 1. 先用对应官方镜像烧卡：Duo 64M 用 V1.1.4（推荐），Duo 256M 用 V2.0.1 RISC-V 镜像（**不要用 ARM64 镜像**，Duo 256M 需保持 pin 35 断开）。
 2. 将 SD 卡的 **第一个 FAT32 分区（p1）** 挂载到电脑（Windows 通常自动出现为 `boot` 盘；macOS 在 `/Volumes/boot`；Linux 用 `lsblk` 找到 `p1` 后挂载）。
-3. 备份原 `boot.sd`（以及 `fip.bin`），把下载的对应 `boot.sd` 复制为分区根目录的 `boot.sd`（v1.0.0 文件约 177–196 KiB；`main` 新构建约 337–357 KiB（新增内置工具与 scp））：
+3. 备份原 `boot.sd`（以及 `fip.bin`），把下载的对应 `boot.sd` 复制为分区根目录的 `boot.sd`（v1.0.0 文件约 177–196 KiB；`main` 新构建约 338–357 KiB（新增内置工具与 scp））：
 
 ```bash
 # 以 p1 挂载在 /mnt/boot 为例
@@ -215,7 +215,7 @@ exit
 | 主机完全看不到 USB 设备 | 换支持数据的 USB-C 线；直接插主机 USB 口；确认板端 USB-C 口是数据口；看蓝灯是否闪烁；Linux 看 `dmesg`，macOS 看 `system_profiler SPUSBDataType` 是否出现 `vela NCM` |
 | 看到 `vela NCM` 但网卡没有 IP / `inactive` | 等几秒让 DHCP 完成；检查系统网络服务已启用；可先手动配 `192.168.42.100/24`；查看是否被 VPN/虚拟网卡路由抢占；macOS 可在“系统设置 → 网络”中检查 USB 以太网服务 |
 | `ping 192.168.42.1` 不通 | 确认主机接口处于 `UP` 且有 `192.168.42.x` 地址、路由 `192.168.42.0/24` 指向该 USB 接口；确认没有把 USB 网卡桥接到其他网络；尝试 `sudo tcpdump -i enX -n`（macOS）或 `sudo tcpdump -i usb0 -n`（Linux）观察 ARP/ICMP |
-| SSH 连接被拒绝/超时 | 先确认能 `ping 192.168.42.1`；确认密码为 `milkv`；`sshd` 单连接串行，若已有一个空闲 SSH 会话未退出，先退出旧会话；确认连接的是板端而不仅是同名 VPN 路由 |
+| SSH 连接被拒绝/超时 | 先确认能 `ping 192.168.42.1`；确认密码为 `milkv`；v1.0.0 的 `sshd` 单连接串行，若已有空闲 SSH 会话需退出；`main` 新构建为 6-worker 并发池，若 6 个空闲/慢速会话占满 worker 也会阻塞后续连接；确认连接的是板端而不仅是同名 VPN 路由 |
 | 登录后 `ls` 输出错位/阶梯状 | 使用 v1.0.0 或更新镜像（已修复 pty 的 LF→CRLF 输出）；旧诊断镜像没有该修复 |
 | Duo 256M 黑屏/蓝灯不闪 | 确认 pin 35 未短接 GND（必须 RISC-V 启动），使用的是 RISC-V 版官方基础镜像或本 Release 的 `duo256m` 镜像 |
 | 忘记改过的文件 | 根文件系统在 RAM，重新上电即恢复默认内容 |
@@ -227,5 +227,5 @@ exit
 - **Milk-V Duo 64M（CV1800B）**：已在实机验证启动（stock U-Boot FIT）、蓝色 LED 心跳、CDC-NCM 枚举（macOS）、DHCP 自动分配（macOS 获得 `192.168.42.x`）、SSH 登录与命令执行、NCM 数据收发。最新的 pty CRLF 修复通过 QEMU 端到端测试与单元测试；串口、Linux/Windows 主机与 RNDIS 未在本次实机验证中覆盖。
 - **Milk-V Duo 256M（SG2002）**：**尚未在 Duo 256M 实机上验证**。与 Duo 64M 共用内核、DWC2/USB-NCM、DHCP 与 SSH 实现，构建产物已通过 FIT/LZMA/DTB/整卡镜像结构与启动分区校验；首次在 256M 上使用前建议先备份原卡，并保留官方 `boot.sd` 以便恢复。
 - 根文件系统在 RAM，掉电丢失；v1.0.0 无 SDHCI 驱动、不挂载官方 p2 rootfs；`main` 新增的可选 SDHCI p2 持久根盘（768 MiB）需显式生成镜像且尚未实机验证，详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。不支持 Wi-Fi/蓝牙/摄像头/TPU/以太网口/副核。
-- v1.0.0 的 SSH 为演示级子集：固定主机密钥、默认公开密码、无硬件 RNG、无 rekey/SCP/SFTP/端口转发、单连接串行，详见 [SECURITY.md](../SECURITY.md)。`main` 开发分支新增 rekey/端口转发/SFTP/legacy SCP 与 PTY shell，但仍是固定主机密钥/公开密码/无硬件 RNG，且新功能尚未实机验证、未包含在 v1.0.0 资产中。
+- v1.0.0 的 SSH 为演示级子集：固定主机密钥、默认公开密码、无硬件 RNG、无 rekey/SCP/SFTP/端口转发、单连接串行，详见 [SECURITY.md](../SECURITY.md)。`main` 开发分支新增 6-worker 并发池、rekey/端口转发/SFTP/legacy SCP 与 PTY shell，但仍是固定主机密钥/公开密码/无硬件 RNG，且新功能尚未实机验证、未包含在 v1.0.0 资产中。
 - 本项目的许可证与第三方 DTB/官方基础镜像来源见仓库 [LICENSE](../LICENSE) 与 [README 致谢](../README.md#9-致谢与许可)。

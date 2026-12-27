@@ -31,11 +31,14 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
   无端口白名单）。SFTP/SCP 路径以根 `/` 归一化且限制在 Vela 路径长度/句柄数内，但没有 chroot/配额/
   速率限制；SFTP 的 `setstat/fsetstat` 元数据修改是 no-op，不支持符号链接/硬链接/扩展属性。共享或
   不可信网络中的客户端可利用上述能力访问板端及相邻网络，必须仅允许可信客户端连接 SSH。
-- **资源与拒绝服务**：`sshd` 单进程串行处理连接，每个连接只支持一个 session 通道；空闲会话或大文件
-  传输会阻塞后续连接。无连接数/时长限制、无审计日志、无速率限制器（仅单连接认证失败 6 次后断开）；
-  SFTP 单连接最多 12 个打开句柄、64 KiB 输入/响应缓冲，legacy SCP 限制单路径分量与目录深度。内核
-  网络栈为精简实现，socket 表仅 12 项、收包队列 64 帧，未经完整模糊测试；不要将 TCP 22/转发端口或
-  USB 网卡桥接到不可信网络。
+- **资源与拒绝服务**：`sshd` 父进程维护 **6 个持久 worker** 的 prefork 池，每个 worker 同时处理一个
+  连接（每连接仍只支持一个 session 通道），监听 backlog 8。空闲或慢速握手会话会让 worker 保持忙碌，
+  6 个连接即可占满连接池，后续连接排队或被丢弃；没有每连接握手超时、总连接数/时长配额、审计日志或
+  速率限制器（仅单连接认证失败 6 次后断开）。每个 worker 约 550 KiB BSS 的独立地址空间（fork 复制），
+  内存和进程表有界但会被空闲连接占用。SFTP 单连接最多 12 个打开句柄、64 KiB 输入/响应缓冲，legacy SCP
+  限制单路径分量与目录深度。内核网络栈为精简实现，socket 表 32 项、收包队列 64 帧、每监听队列 8；
+  6 worker 同时做端口转发/SFTP/系统工具时仍可能耗尽全局表，未经完整模糊测试；不要将 TCP 22/转发端口
+  或 USB 网卡桥接到不可信网络。
 - **内存安全**：内核在 `ReleaseSafe` 下保留 Zig 边界检查，`sshd` 以 `ReleaseSafe` 编译并剥离调试
   符号；但 C 用户程序、内核中 C 风格共享代码与协议实现并非形式化验证，且没有 ASLR、栈保护
   （freestanding xv6 用户程序无 libc stack canary）或 W^X 强化。
@@ -70,10 +73,15 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 - 内核 `File` 复用槽位时完整清零指针/标志（含 `nonblocking`）；socket 引入所有权规则避免已关闭连接
   的悬空槽位；`/dev/null` 使用独立 major 2 设备而非空指针特判；PTY master 非阻塞写按内核实际接受
   字节数更新 SSH 窗口。
+- `sshd` 改为 6-worker 预派生并发模型：父进程只持监听 socket 并用 `wait(0)` 监督/回收 worker，任一
+  worker 因 `ReleaseSafe` 边界检查失败或异常退出后立即补建，不会拖垮整个服务；各 worker 地址空间与
+  `Server` 状态相互隔离，共享内核资源由自旋锁保护。内核相应将 socket 表扩至 32、accept 队列扩至 8、
+  每进程 fd 表扩至 24、全局文件表 160、inode 缓存 128，避免并发 SFTP/forwarding 时资源表溢出或 panic。
 - `tools/test-qemu.sh` 覆盖错误密码拒绝、失败认证后仍可正常重连、SSH exec / pty / 交互行编辑、
-  重定向与 `/dev/null`、SFTP `scp`/`sftp`、legacy `scp -O`、rekey（客户端 RekeyLimit 与服务端 >1 MiB）、
-  `ssh -L`/`-R`、顺序重连及 `vela-top`/`vela-ed`；`usertests` 覆盖 PTY、rename/lseek 与回环 TCP/
-  `shutdown` 半关闭；`zig build ssh-host-test` 用同一协议库在主机验证。
+  并发 sessions（worker 池）、重定向与 `/dev/null`、SFTP `scp`/`sftp`、legacy `scp -O`、rekey（客户端
+  RekeyLimit 与服务端 >1 MiB）、`ssh -L`/`-R`、顺序重连及 `vela-top`/`vela-ed`；`usertests` 覆盖 PTY、
+  rename/lseek 与回环 TCP/`shutdown` 半关闭；`zig build ssh-host-test` 用同一协议库在主机验证。QEMU 中还
+  手工验证 6 路并发连接及 worker 被杀后的自动补建。
 
 ## 安全使用建议
 

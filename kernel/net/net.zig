@@ -37,14 +37,14 @@ pub const pollin: u16 = 0x0001;
 pub const pollerr: u16 = 0x0008;
 pub const pollhup: u16 = 0x0010;
 
-const max_sockets = 12;
+const max_sockets = 32;
 const rx_buf_size = 8192;
 const tx_buf_size = 8192;
 const mss = 1400;
 const max_frame = 1536;
 const arp_entries = 8;
 const arp_ttl_ticks = 6000; // 60 s at 10 ms ticks
-const accept_q_size = 4;
+const accept_q_size = 8;
 
 const ip_proto_icmp: u8 = 1;
 const ip_proto_tcp: u8 = 6;
