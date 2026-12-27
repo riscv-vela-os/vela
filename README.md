@@ -250,7 +250,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 > - **Duo 256M 254 MiB 内存扩展**（`phy_stop=0x8fe00000`，保留顶部 2 MiB fast_image）：构建/边界校验通过，尚未实机运行；Duo 64M 的 `phy_stop` 保持 `0x83f40000`。
 > - **文件系统 v2**（68 字节 `dinode`/15 inodes per block、双级间接、128 块日志/160 块缓存）：已在 QEMU `qemu` / `qemu-ramdisk` 与 `usertests` 中验证；不兼容旧版镜像 layout，SD 卡 p2 需用新工具重新生成。
 >
-> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net、SSH exec/pty/错误密码限制/重连）；NCM/RNDIS/DHCP 单元测试、`sshlib` PTY 单测、`sdprobe` 文件系统探测单测与 `ssh-host-test` 通过。
+> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net）；`tools/test-qemu.sh` 14 组端到端测试（exec/pty、shell 行编辑与语法、SFTP/legacy SCP、rekey、`-L/-R` 转发、`vela-top`/`vela-ed`）以及 `usertests`（含 PTY/rename/loopback）在 Debug 与 ReleaseSafe 均通过；NCM/RNDIS/DHCP、`sdprobe` 单元测试与 `ssh-host-test` 通过。`main` 的 PTY/新 shell/SSH 扩展/原生工具尚未在 Duo 实机上验证。
 
 ---
 
@@ -419,6 +419,7 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 - `zig build ssh-host-test` 构建通过，主机原生服务用 OpenSSH 实测 exec 与 `scp`（SFTP）上传通过；`zig test kernel/net/rndis.zig`、`ncm.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig` 全部通过。
 - 原生工具：`user/vela-top`（约 101 KiB）与 `user/vela-ed`（约 145 KiB）均为 `ReleaseSafe`、stripped、soft-float RISC-V ELF，打包进 `fs.img`；QEMU 中验证 `vela-top --version/--help/--once --no-color` 与交互进入/退出（alt screen、`h` 帮助、`q` 退出），`vela-ed` 打开文件、插入文本、`:wq` 经 rename 保存且内容一致。
 - `tools/test-qemu.sh` 中的 1.45 MiB `cat sshd ×8` 服务端 rekey 传输在 6 秒内字节一致（3840 字节管道 + 64 帧收包队列修复后）；`ssh -L/-R` 通过真实 QEMU slirp hostfwd 与主机 echo 服务端验证。
+- `zig build duo-image -Dplatform=duo64/duo256 -Doptimize=ReleaseSafe` 重新构建通过，并用 `dumpimage -l` 校验：`boot.sd` 均为 LZMA `kernel-1`、配置名（Duo 64M 含 V1/V2 双配置，Duo 256M 单配置）和 `fdt-1/fdt-2` SHA-256 与 `tools/*.dtb` 一致（产物大小与最新内存布局已同步到构建产物小节）。
 - 发布资产：`v1.0.0` GitHub Release 的镜像/`boot.sd`/`SHA256SUMS` 保持不变；上述 SSH rekey/转发/SFTP/SCP、新 shell、PTY/回环 TCP、`vela-top`/`vela-ed` 与内核修改均属于 `main` 开发分支，尚未生成新 Release 资产。
 - **尚未实机验证**：Duo 64M / Duo 256M 上的上述新功能实机路径（PTY shell/行编辑、rekey、SFTP/legacy SCP、端口转发、`vela-top`/`vela-ed`）；以及此前的 SDHCI 持久化 p2 根盘、Duo 256M 254 MiB 内存扩展。Duo 64M 仅验证过 v1.0.0 的 FIT 启动、LED 心跳、CDC-NCM/DHCP 与旧版 SSH 登录；Duo 256M 未实机验证。
 
