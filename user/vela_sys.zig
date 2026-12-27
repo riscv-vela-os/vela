@@ -38,6 +38,7 @@ pub const SYS_ioctl = 31;
 pub const SYS_connect = 32;
 pub const SYS_rename = 33;
 pub const SYS_lseek = 34;
+pub const SYS_shutdown = 35;
 
 pub const O_RDONLY: u32 = 0x000;
 pub const O_WRONLY: u32 = 0x001;
@@ -61,6 +62,7 @@ pub const TIOCSWINSZ: u32 = 0x5414;
 pub const ICANON: u32 = 0x0002;
 pub const ECHO: u32 = 0x0008;
 pub const ISIG: u32 = 0x0001;
+pub const FIONBIO: u32 = 0x5421;
 
 pub const POLLIN: u16 = 0x0001;
 pub const POLLOUT: u16 = 0x0004;
@@ -207,6 +209,37 @@ pub fn sleepTicks(ticks: i32) void {
 
 pub fn uptimeTicks() u64 {
     return @intCast(syscall2(SYS_uptime, 0, 0));
+}
+
+/// Create an IPv4 TCP socket; returns fd or -1.
+pub fn socket(domain: usize, sock_type: usize, proto: usize) i32 {
+    const r = syscall3(SYS_socket, domain, sock_type, proto);
+    if (r < 0) return -1;
+    return @intCast(r);
+}
+
+pub fn bind(fd: i32, port: u16) bool {
+    return syscall3(SYS_bind, @intCast(fd), port, 0) == 0;
+}
+
+pub fn listen(fd: i32, backlog: i32) bool {
+    return syscall3(SYS_listen, @intCast(fd), @intCast(backlog), 0) == 0;
+}
+
+/// Blocking accept; returns new fd or -1.
+pub fn accept(fd: i32) i32 {
+    const r = syscall3(SYS_accept, @intCast(fd), 0, 0);
+    if (r < 0) return -1;
+    return @intCast(r);
+}
+
+/// Connect to an IPv4 address in host byte order; returns true on success.
+pub fn connect(fd: i32, ip_host_order: u32, port: u16) bool {
+    return syscall3(SYS_connect, @intCast(fd), ip_host_order, port) == 0;
+}
+
+pub fn shutdownWrite(fd: i32) bool {
+    return syscall3(SYS_shutdown, @intCast(fd), 1, 0) == 0;
 }
 
 pub fn poll(fds: []PollFd, timeout_ticks: i32) i32 {

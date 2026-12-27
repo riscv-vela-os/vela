@@ -367,6 +367,7 @@ user/
   sh.c printf.c init.c ... 用户程序（sh 为 bash 风格行编辑/语法/别名/内建；init 创建 /dev/null）
   top.c ps.c free.c df.c uname.c uptime.c sleep.c clear.c touch.c cp.c whoami.c hostname.c
   vela_sys.zig / vela_alloc.zig  Vela 原生工具共享的 syscall ABI 与 sbrk 分配器
+  vela-httpd.zig               原生 HTTP/1.1 服务器示例（`zig build httpd`，经 scp 部署，不默认打入 fs.img）
   vela-top/              vela-top 原生移植（后端读取 meminfo/procinfo/fsinfo）
   vela-ed/               vela-ed 原生移植（PTY 终端、rename 原子保存）
 tools/

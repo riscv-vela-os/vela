@@ -423,6 +423,40 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // vela-httpd (native Vela HTTP server; installed for scp deployment, not
+    // packed into the default fs.img) ------------------------------------------
+    {
+        const vela_httpd_module = b.createModule(.{
+            .root_source_file = b.path("user/vela-httpd.zig"),
+            .target = vela_soft,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+            .code_model = .medium,
+            .omit_frame_pointer = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        });
+        const exe = b.addExecutable(.{
+            .name = "vela-httpd",
+            .root_module = vela_httpd_module,
+        });
+        exe.setLinkerScript(b.path("user/user.ld"));
+        exe.link_z_max_page_size = 4096;
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        exe.link_gc_sections = true;
+        exe.entry = .{ .symbol_name = "main" };
+        const install_httpd = b.addInstallArtifact(exe, .{
+            .dest_dir = .{
+                .override = .{ .custom = "user" },
+            },
+        });
+        build_user_step.dependOn(&install_httpd.step);
+        const httpd_step = b.step("httpd", "Build the native Vela HTTP server");
+        httpd_step.dependOn(&install_httpd.step);
+    }
+
     // fs.img ------------------------------------------------------------------
     {
         const rm_image_cmd = b.addSystemCommand(&.{ "rm", "-f", "fs.img" });
