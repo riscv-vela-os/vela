@@ -34,6 +34,7 @@
 
 int fssize = FSSIZE;
 int ninodes = NINODES;
+int devtmp = 0;
 int nbitmap;
 int ninodeblocks;
 int nlog = LOGSIZE;
@@ -47,12 +48,16 @@ uint freeinode = 1;
 uint freeblock;
 
 void balloc(int);
+uint allocblock(void);
 void wsect(uint, void *);
 void winode(uint, struct dinode *);
 void rinode(uint inum, struct dinode *ip);
 void rsect(uint sec, void *buf);
 uint ialloc(ushort type);
 void iappend(uint inum, void *p, int n);
+void add_deventry(uint inum, const char *name, uint target);
+uint add_devnode(uint parent, const char *name, ushort major, ushort minor);
+uint add_devdir(uint parent, const char *name);
 void die(const char *);
 
 // convert to riscv byte order
@@ -95,6 +100,9 @@ int main(int argc, char *argv[]) {
     env = getenv("VELA_MKFS_INODES");
     if (env != 0 && *env != 0)
       ninodes = atoi(env);
+    env = getenv("VELA_MKFS_DEVTMP");
+    if (env != 0 && *env != 0)
+      devtmp = atoi(env) != 0;
     if (fssize < 100 || fssize > 786432)
       die("invalid VELA_MKFS_SIZE (must be 100..786432 blocks)");
     if (ninodes < 20 || ninodes > 60000)
@@ -115,6 +123,8 @@ int main(int argc, char *argv[]) {
 
   // 1 fs block = 1 disk sector
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
+  if (nmeta + 10 > fssize)
+    die("filesystem size too small for metadata");
   nblocks = fssize - nmeta;
 
   sb.magic = FSMAGIC;
@@ -186,6 +196,18 @@ int main(int argc, char *argv[]) {
     close(fd);
   }
 
+  // Optionally pre-create /console, /dev, /dev/null so a persistent root
+  // does not need to modify the card on its very first boot.
+  if (devtmp) {
+    add_devnode(rootino, "console", 1, 0);
+    uint devino = add_devdir(rootino, "dev");
+    add_devnode(devino, "null", 2, 0);
+    // Match mkdir()'s parent link count update.
+    rinode(rootino, &din);
+    din.nlink = xshort(xint(din.nlink) + 1);
+    winode(rootino, &din);
+  }
+
   // fix size of root inode dir
   rinode(rootino, &din);
   off = xint(din.size);
@@ -235,7 +257,15 @@ void rsect(uint sec, void *buf) {
     die("read");
 }
 
+uint allocblock(void) {
+  if (freeblock >= (uint)fssize)
+    die("mkfs: out of data blocks");
+  return freeblock++;
+}
+
 uint ialloc(ushort type) {
+  if (freeinode >= (uint)ninodes)
+    die("mkfs: out of inodes");
   uint inum = freeinode++;
   struct dinode din;
 
@@ -284,16 +314,16 @@ void iappend(uint inum, void *xp, int n) {
     assert(fbn < MAXFILE);
     if (fbn < NDIRECT) {
       if (xint(din.addrs[fbn]) == 0) {
-        din.addrs[fbn] = xint(freeblock++);
+        din.addrs[fbn] = xint(allocblock());
       }
       x = xint(din.addrs[fbn]);
     } else if (fbn < NDIRECT + NINDIRECT) {
       if (xint(din.addrs[NDIRECT]) == 0) {
-        din.addrs[NDIRECT] = xint(freeblock++);
+        din.addrs[NDIRECT] = xint(allocblock());
       }
       rsect(xint(din.addrs[NDIRECT]), (char *)indirect);
       if (indirect[fbn - NDIRECT] == 0) {
-        indirect[fbn - NDIRECT] = xint(freeblock++);
+        indirect[fbn - NDIRECT] = xint(allocblock());
         wsect(xint(din.addrs[NDIRECT]), (char *)indirect);
       }
       x = xint(indirect[fbn - NDIRECT]);
@@ -304,18 +334,18 @@ void iappend(uint inum, void *xp, int n) {
       uint root, leaf;
 
       if (xint(din.addrs[NDIRECT + 1]) == 0) {
-        din.addrs[NDIRECT + 1] = xint(freeblock++);
+        din.addrs[NDIRECT + 1] = xint(allocblock());
       }
       root = xint(din.addrs[NDIRECT + 1]);
       rsect(root, (char *)indirect2);
       if (indirect2[outer] == 0) {
-        indirect2[outer] = xint(freeblock++);
+        indirect2[outer] = xint(allocblock());
         wsect(root, (char *)indirect2);
       }
       leaf = xint(indirect2[outer]);
       rsect(leaf, (char *)indirect);
       if (indirect[inner] == 0) {
-        indirect[inner] = xint(freeblock++);
+        indirect[inner] = xint(allocblock());
         wsect(leaf, (char *)indirect);
       }
       x = xint(indirect[inner]);
@@ -330,6 +360,33 @@ void iappend(uint inum, void *xp, int n) {
   }
   din.size = xint(off);
   winode(inum, &din);
+}
+
+void add_deventry(uint inum, const char *name, uint target) {
+  struct dirent de;
+  bzero(&de, sizeof(de));
+  de.inum = xshort(target);
+  strncpy(de.name, name, DIRSIZ);
+  iappend(inum, &de, sizeof(de));
+}
+
+uint add_devnode(uint parent, const char *name, ushort major, ushort minor) {
+  uint inum = ialloc(T_DEVICE);
+  struct dinode din;
+  rinode(inum, &din);
+  din.major = xshort(major);
+  din.minor = xshort(minor);
+  winode(inum, &din);
+  add_deventry(parent, name, inum);
+  return inum;
+}
+
+uint add_devdir(uint parent, const char *name) {
+  uint inum = ialloc(T_DIR);
+  add_deventry(inum, ".", inum);
+  add_deventry(inum, "..", parent);
+  add_deventry(parent, name, inum);
+  return inum;
 }
 
 void die(const char *s) {

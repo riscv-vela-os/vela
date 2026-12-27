@@ -2,9 +2,10 @@
 //!
 //! Kept free of kernel imports so the validation rules can be unit-tested on
 //! the host (`zig test kernel/fs/sdprobe.zig`).  The SDHCI driver only
-//! trusts a partition after both the MBR signature and every superblock layout
-//! invariant checked here pass; anything else must fall back to the safe
-//! embedded RAM disk instead of mounting a malformed filesystem.
+//! trusts a partition after both the MBR signature and every superblock,
+//! journal, root-inode, root-directory and metadata-bitmap invariant checked
+//! here pass; anything else must fall back to the safe embedded RAM disk
+//! instead of mounting a malformed or partially written filesystem.
 
 const std = @import("std");
 const layout = @import("layout.zig");
@@ -28,7 +29,20 @@ pub const SuperblockInfo = struct {
     fs_blocks: u32,
     n_blocks: u32,
     n_inodes: u32,
+    n_log: u32,
+    log_start: u32,
     inode_start: u32,
+    inode_blocks: u32,
+    bitmap_start: u32,
+    bitmap_blocks: u32,
+    /// First data block (== number of metadata blocks); block addresses in
+    /// inodes must never point below this value.
+    data_start: u32,
+};
+
+pub const RootInodeInfo = struct {
+    size: u32,
+    first_block: u32,
 };
 
 pub const ProbeError = error{
@@ -42,12 +56,24 @@ pub const ProbeError = error{
     UnsupportedGeometry,
     BadJournal,
     BadRootInode,
+    BadBitmap,
 };
 
 pub const inode_size = layout.disk_inode_size;
 
+fn readU16le(bytes: []const u8) u16 {
+    return std.mem.readInt(u16, bytes[0..2], .little);
+}
+
 fn readU32le(bytes: []const u8) u32 {
     return std.mem.readInt(u32, bytes[0..4], .little);
+}
+
+fn allZero(bytes: []const u8) bool {
+    for (bytes) |b| {
+        if (b != 0) return false;
+    }
+    return true;
 }
 
 /// Parse the four primary MBR entries.  `mbr` must be one 512-byte sector.
@@ -95,19 +121,28 @@ pub fn validateSuperblock(
     if (n_log != expected_log_size) return error.BadLayout;
     if (n_inodes < 2 or n_inodes > 60_000) return error.UnsupportedGeometry;
     if (log_start != 2) return error.BadLayout;
+    const log_end: u64 = @as(u64, log_start) + @as(u64, n_log);
+    if (log_end > @as(u64, size)) return error.BadLayout;
 
     const inode_blocks = n_inodes / inodes_per_block + 1;
     if (inode_start != log_start + n_log) return error.BadLayout;
-    if (bitmap_start != @as(u64, inode_start) + inode_blocks) return error.BadLayout;
+    const inode_end: u64 = @as(u64, inode_start) + @as(u64, inode_blocks);
+    if (inode_end > @as(u64, size)) return error.BadLayout;
+    if (@as(u64, bitmap_start) != inode_end) return error.BadLayout;
 
-    const bitmap_blocks = @as(u64, size) / bitmap_bits_per_block + 1;
+    const bitmap_blocks = @as(u64, size) / @as(u64, bitmap_bits_per_block) + 1;
+    const bitmap_end: u64 = @as(u64, bitmap_start) + bitmap_blocks;
+    if (bitmap_end > @as(u64, size)) return error.BadLayout;
     // A single unlink/truncate may free blocks spread across every bitmap
     // block of the filesystem; one journal transaction must be able to hold
     // all those bitmap updates plus inode/directory blocks.
-    if (bitmap_blocks + 8 > expected_log_size) return error.UnsupportedGeometry;
-    const nmeta = @as(u64, 2) + n_log + inode_blocks + bitmap_blocks;
+    if (bitmap_blocks + 8 > @as(u64, expected_log_size)) return error.UnsupportedGeometry;
+    const nmeta: u64 = 2 + @as(u64, n_log) + @as(u64, inode_blocks) + bitmap_blocks;
+    // The probe validates the metadata region through the first bitmap block;
+    // every supported geometry has all metadata inside blocks 0..8191.
+    if (nmeta > @as(u64, bitmap_bits_per_block)) return error.UnsupportedGeometry;
     if (@as(u64, size) <= nmeta + 8) return error.BadLayout;
-    if (n_blocks != size - nmeta) return error.BadLayout;
+    if (@as(u64, n_blocks) != @as(u64, size) - nmeta) return error.BadLayout;
 
     return .{
         .part_index = 0,
@@ -116,7 +151,13 @@ pub fn validateSuperblock(
         .fs_blocks = size,
         .n_blocks = n_blocks,
         .n_inodes = n_inodes,
+        .n_log = n_log,
+        .log_start = log_start,
         .inode_start = inode_start,
+        .inode_blocks = inode_blocks,
+        .bitmap_start = bitmap_start,
+        .bitmap_blocks = @intCast(bitmap_blocks),
+        .data_start = @intCast(nmeta),
     };
 }
 
@@ -124,40 +165,141 @@ pub fn validateSuperblock(
 /// block).  The header layout is `u32 n; u32 block[n]`; all 127 possible
 /// entries for a 128-block journal fit in one 512-byte sector.  Rejecting a
 /// corrupt header here prevents journal recovery from writing to arbitrary
-/// blocks of the partition (and lets boot fall back to the RAM disk).
+/// blocks of the partition (including the superblock or the log itself, which
+/// could deadlock/duplicate buffers during replay) and lets boot fall back to
+/// the RAM disk.
 pub fn validateJournalHeader(
     header_sector: *const [sector_size]u8,
     fs_blocks: u32,
     expected_log_size: u32,
+    min_home_block: u32,
 ) ProbeError!void {
     // 4-byte count + 127 * 4-byte block entries fill one 512-byte sector.
     if (expected_log_size < 2 or expected_log_size > 128) {
         return error.UnsupportedGeometry;
     }
+    if (min_home_block < 2 or min_home_block >= fs_blocks) {
+        return error.UnsupportedGeometry;
+    }
     const n = readU32le(header_sector[0..4]);
     if (n > expected_log_size - 1) return error.BadJournal;
+
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         const off: usize = 4 + @as(usize, i) * 4;
         const blockno = readU32le(header_sector[off..][0..4]);
-        if (blockno == 0 or blockno >= fs_blocks) return error.BadJournal;
+        // Valid transactions only modify inode/bitmap/data blocks; block 0,
+        // the superblock, and the journal area must never be replay targets.
+        if (blockno < min_home_block or blockno >= fs_blocks) return error.BadJournal;
+        var j: u32 = 0;
+        while (j < i) : (j += 1) {
+            const prev_off: usize = 4 + @as(usize, j) * 4;
+            if (readU32le(header_sector[prev_off..][0..4]) == blockno) {
+                return error.BadJournal;
+            }
+        }
     }
 }
 
 /// Validate the root inode fields that the mount path depends on.  `bytes`
 /// points at the 68-byte root inode (inode number 1) inside the first inode
-/// block: type directory, nlink >= 1, plausible size and a direct data block
-/// inside the filesystem.
-pub fn validateRootInode(bytes: *const [inode_size]u8, fs_blocks: u32) ProbeError!void {
-    const kind = std.mem.readInt(u16, bytes[0..2], .little);
-    const nlink = std.mem.readInt(u16, bytes[6..8], .little);
+/// block: type directory, nlink >= 1, plausible size, and every non-zero
+/// direct/indirect block pointer inside the data area without duplicates.
+pub fn validateRootInode(
+    bytes: *const [inode_size]u8,
+    fs_blocks: u32,
+    data_start: u32,
+) ProbeError!RootInodeInfo {
+    const kind = readU16le(bytes[0..2]);
+    const major = readU16le(bytes[2..4]);
+    const minor = readU16le(bytes[4..6]);
+    const nlink = readU16le(bytes[6..8]);
     const size = readU32le(bytes[8..12]);
-    const first_block = readU32le(bytes[12..16]);
     if (kind != 1) return error.BadRootInode; // T_DIR
+    if (major != 0 or minor != 0) return error.BadRootInode;
     if (nlink == 0) return error.BadRootInode;
-    if (size == 0) return error.BadRootInode;
-    if (@as(u64, size) > @as(u64, fs_blocks) * fs_block_size) return error.BadRootInode;
-    if (first_block == 0 or first_block >= fs_blocks) return error.BadRootInode;
+    if (size < layout.dirent_size * 2) return error.BadRootInode;
+    if (size % layout.dirent_size != 0) return error.BadRootInode;
+    if (@as(u64, size) > @as(u64, layout.max_file) * fs_block_size) {
+        return error.BadRootInode;
+    }
+
+    var addrs: [layout.n_direct + 2]u32 = undefined;
+    for (&addrs, 0..) |*addr, i| {
+        addr.* = readU32le(bytes[12 + i * 4 ..][0..4]);
+    }
+    if (addrs[0] == 0) return error.BadRootInode;
+    for (addrs, 0..) |addr, i| {
+        if (addr == 0) continue;
+        if (addr < data_start or addr >= fs_blocks) return error.BadRootInode;
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            if (addrs[j] == addr) return error.BadRootInode;
+        }
+    }
+    return .{ .size = size, .first_block = addrs[0] };
+}
+
+/// Validate the first 1 KiB data block of the root directory.  Checks that
+/// "." and ".." are intact and every non-empty entry refers to a plausible
+/// inode number below the filesystem's inode count.
+pub fn validateRootDirBlock(
+    block: *const [fs_block_size]u8,
+    n_inodes: u32,
+) ProbeError!void {
+    const ds: usize = layout.dirent_size;
+    var off: usize = 0;
+    while (off < block.len) : (off += ds) {
+        const inum = readU16le(block[off..][0..2]);
+        const name = block[off + 2 ..][0..layout.dir_size];
+        if (off == 0) {
+            if (inum != layout.root_ino) return error.BadRootInode;
+            if (name[0] != '.' or name[1] != 0 or !allZero(name[2..])) {
+                return error.BadRootInode;
+            }
+        } else if (off == ds) {
+            if (inum != layout.root_ino) return error.BadRootInode;
+            if (name[0] != '.' or name[1] != '.' or name[2] != 0 or
+                !allZero(name[3..]))
+            {
+                return error.BadRootInode;
+            }
+        } else if (inum != 0) {
+            if (inum >= n_inodes) return error.BadRootInode;
+            if (name[0] == 0) return error.BadRootInode;
+        }
+    }
+}
+
+/// Verify that all metadata blocks (boot, superblock, journal, inode blocks
+/// and bitmap blocks) are marked allocated in the first bitmap block.  A
+/// corrupted bitmap must not let the allocator overwrite filesystem metadata.
+pub fn validateMetadataBitmap(
+    bitmap_block: *const [fs_block_size]u8,
+    data_start: u32,
+) ProbeError!void {
+    if (data_start == 0 or data_start > bitmap_bits_per_block) {
+        return error.UnsupportedGeometry;
+    }
+    var blockno: u32 = 0;
+    while (blockno < data_start) : (blockno += 1) {
+        const bit: u3 = @intCast(blockno % 8);
+        if (bitmap_block[blockno / 8] & (@as(u8, 1) << bit) == 0) {
+            return error.BadBitmap;
+        }
+    }
+}
+
+/// Verify that `blockno` is marked in use in its bitmap block.
+pub fn validateBlockUsed(
+    bitmap_block: *const [fs_block_size]u8,
+    blockno: u32,
+) ProbeError!void {
+    const bit_in_block = blockno % bitmap_bits_per_block;
+    const bit: u3 = @intCast(bit_in_block % 8);
+    if (bitmap_block[bit_in_block / 8] & (@as(u8, 1) << bit) == 0) {
+        return error.BadBitmap;
+    }
 }
 
 /// Probe partition 2 (the official Linux rootfs slot) for a Vela FS.
@@ -193,6 +335,10 @@ fn putU32le(bytes: []u8, v: u32) void {
     std.mem.writeInt(u32, bytes[0..4], v, .little);
 }
 
+fn putU16le(bytes: []u8, v: u16) void {
+    std.mem.writeInt(u16, bytes[0..2], v, .little);
+}
+
 fn makeTestSuperblock(buf: *[32]u8, size: u32, n_inodes: u32, n_log: u32, ipb: u32) void {
     @memset(buf, 0);
     const inode_blocks = n_inodes / ipb + 1;
@@ -219,18 +365,43 @@ fn makeTestMbr(start: u32, sectors: u32, ptype: u8) [sector_size]u8 {
     return mbr;
 }
 
+fn makeTestRootInode(buf: *[inode_size]u8) void {
+    @memset(buf, 0);
+    putU16le(buf[0..2], 1); // T_DIR
+    putU16le(buf[6..8], 1); // nlink = 1
+    putU32le(buf[8..12], 1024);
+    putU32le(buf[12..16], 501);
+}
+
+fn makeTestRootDir(buf: *[fs_block_size]u8) void {
+    @memset(buf, 0);
+    putU16le(buf[0..2], 1);
+    buf[2] = '.';
+    putU16le(buf[16..18], 1);
+    buf[18] = '.';
+    buf[19] = '.';
+    putU16le(buf[32..34], 2);
+    buf[34] = 'x';
+}
+
 test "valid 4 MiB and 768 MiB filesystems probe cleanly" {
     // Default embedded ramdisk: 4096 blocks, 200 inodes, log 128, 15 inodes/block.
     var sb: [32]u8 = undefined;
     makeTestSuperblock(&sb, 4096, 200, 128, 15);
     const a = try validateSuperblock(&sb, 4096, 128, 15);
     try std.testing.expectEqual(@as(u32, 4096), a.fs_blocks);
+    try std.testing.expectEqual(@as(u32, 145), a.data_start);
 
     // Official p2: 1,572,864 sectors = 786,432 KiB blocks = 768 MiB.
     makeTestSuperblock(&sb, 786_432, 4096, 128, 15);
     const b = try validateSuperblock(&sb, 786_432, 128, 15);
     try std.testing.expectEqual(@as(u32, 786_432), b.fs_blocks);
     try std.testing.expectEqual(@as(u32, 4096), b.n_inodes);
+    try std.testing.expectEqual(@as(u32, 130), b.inode_start);
+    try std.testing.expectEqual(@as(u32, 274), b.inode_blocks);
+    try std.testing.expectEqual(@as(u32, 404), b.bitmap_start);
+    try std.testing.expectEqual(@as(u32, 97), b.bitmap_blocks);
+    try std.testing.expectEqual(@as(u32, 501), b.data_start);
 
     // Larger than the journal can safely free in one transaction.
     makeTestSuperblock(&sb, 1_000_000, 4096, 128, 15);
@@ -254,6 +425,15 @@ test "superblock rejects wrong magic, truncated size, and inconsistent layout" {
 
     makeTestSuperblock(&sb, 4096, 200, 128, 15);
     putU32le(sb[8..12], 9999);
+    try std.testing.expectError(error.BadLayout, validateSuperblock(&sb, 4096, 128, 15));
+
+    // Out-of-range inode/bitmap start must be rejected before mounting.
+    makeTestSuperblock(&sb, 4096, 200, 128, 15);
+    putU32le(sb[24..28], 4000);
+    try std.testing.expectError(error.BadLayout, validateSuperblock(&sb, 4096, 128, 15));
+
+    makeTestSuperblock(&sb, 4096, 200, 128, 15);
+    putU32le(sb[28..32], 4096);
     try std.testing.expectError(error.BadLayout, validateSuperblock(&sb, 4096, 128, 15));
 }
 
@@ -286,38 +466,73 @@ test "partition 2 probe checks MBR and reads superblock across two sectors" {
 
 test "journal header bounds and root inode checks" {
     var hdr: [sector_size]u8 = @splat(0);
-    try validateJournalHeader(&hdr, 786_432, 128); // n == 0 clean
+    try validateJournalHeader(&hdr, 786_432, 128, 130); // n == 0 clean
 
     putU32le(hdr[0..4], 2);
     putU32le(hdr[4..8], 500);
     putU32le(hdr[8..12], 786_431);
-    try validateJournalHeader(&hdr, 786_432, 128);
+    try validateJournalHeader(&hdr, 786_432, 128, 130);
 
     // n above journal capacity.
     putU32le(hdr[0..4], 128);
-    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128));
+    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128, 130));
 
-    // Block index outside filesystem / block zero.
+    // Block index outside filesystem / block zero / metadata home block.
     putU32le(hdr[0..4], 2);
     putU32le(hdr[8..12], 786_432);
-    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128));
+    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128, 130));
     putU32le(hdr[8..12], 0);
-    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128));
+    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128, 130));
+    putU32le(hdr[8..12], 129);
+    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128, 130));
 
-    var inode: [inode_size]u8 = @splat(0);
-    inode[0] = 1; // T_DIR
-    inode[1] = 0;
-    inode[6] = 1; // nlink = 1
-    putU32le(inode[8..12], 1024);
-    putU32le(inode[12..16], 501);
-    try validateRootInode(&inode, 786_432);
+    // Duplicate home blocks could alias the same replay buffer.
+    putU32le(hdr[8..12], 500);
+    try std.testing.expectError(error.BadJournal, validateJournalHeader(&hdr, 786_432, 128, 130));
+
+    var inode: [inode_size]u8 = undefined;
+    makeTestRootInode(&inode);
+    const root = try validateRootInode(&inode, 786_432, 501);
+    try std.testing.expectEqual(@as(u32, 1024), root.size);
+    try std.testing.expectEqual(@as(u32, 501), root.first_block);
 
     inode[0] = 2; // T_FILE
-    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432));
-    inode[0] = 1;
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+    makeTestRootInode(&inode);
     putU32le(inode[12..16], 786_432);
-    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432));
-    putU32le(inode[12..16], 501);
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+    putU32le(inode[12..16], 500); // metadata block
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+    makeTestRootInode(&inode);
     putU32le(inode[8..12], 0);
-    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432));
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+    makeTestRootInode(&inode);
+    putU32le(inode[8..12], 1023); // not a whole number of dirents
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+    makeTestRootInode(&inode);
+    putU32le(inode[16..20], 501); // duplicate direct block
+    try std.testing.expectError(error.BadRootInode, validateRootInode(&inode, 786_432, 501));
+}
+
+test "root directory block and metadata bitmap checks" {
+    var dir: [fs_block_size]u8 = undefined;
+    makeTestRootDir(&dir);
+    try validateRootDirBlock(&dir, 4096);
+
+    putU16le(dir[0..2], 2);
+    try std.testing.expectError(error.BadRootInode, validateRootDirBlock(&dir, 4096));
+    makeTestRootDir(&dir);
+    dir[18] = 'x';
+    try std.testing.expectError(error.BadRootInode, validateRootDirBlock(&dir, 4096));
+    makeTestRootDir(&dir);
+    putU16le(dir[32..34], 4096);
+    try std.testing.expectError(error.BadRootInode, validateRootDirBlock(&dir, 4096));
+
+    var bitmap: [fs_block_size]u8 = @splat(0xff);
+    try validateMetadataBitmap(&bitmap, 501);
+    try validateBlockUsed(&bitmap, 501);
+    bitmap[501 / 8] &= ~(@as(u8, 1) << @intCast(501 % 8));
+    try std.testing.expectError(error.BadBitmap, validateBlockUsed(&bitmap, 501));
+    bitmap[0] &= ~@as(u8, 1);
+    try std.testing.expectError(error.BadBitmap, validateMetadataBitmap(&bitmap, 501));
 }

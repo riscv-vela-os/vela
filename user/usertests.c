@@ -625,6 +625,75 @@ void writebig(char *s) {
   }
 }
 
+// Allocate/free a >8 MiB file so the allocation spans multiple bitmap
+// blocks on the 768 MiB persistent filesystem (skipped on the 4 MiB ramfs).
+void bigdisk(char *s) {
+  struct fsinfo before, after;
+  enum { CHUNK = 3072, WRITES = 3000 }; // 9,216,000 bytes = 9000 blocks
+  static char bigbuf[CHUNK];
+  char tail[8];
+  struct stat st;
+  int i, fd;
+
+  if (fsinfo(&before) < 0) {
+    printf("%s: fsinfo before failed\n", s);
+    exit(1);
+  }
+  if (before.total_blocks < 20000) return; // needs >= 2 bitmap blocks
+  for (i = 0; i < CHUNK; i++) bigbuf[i] = (char)((i * 13 + 7) & 255);
+  unlink("bigdisk");
+  fd = open("bigdisk", O_CREATE | O_RDWR);
+  if (fd < 0) {
+    printf("%s: create failed\n", s);
+    exit(1);
+  }
+  for (i = 0; i < WRITES; i++) {
+    if (write(fd, bigbuf, CHUNK) != CHUNK) {
+      printf("%s: write failed at %d\n", s, i);
+      unlink("bigdisk");
+      exit(1);
+    }
+  }
+  close(fd);
+  fd = open("bigdisk", O_RDONLY);
+  if (fd < 0 || fstat(fd, &st) < 0 || st.size != (uint64)CHUNK * WRITES) {
+    printf("%s: stat/size mismatch\n", s);
+    if (fd >= 0) close(fd);
+    unlink("bigdisk");
+    exit(1);
+  }
+  if (lseek(fd, 0, 0) != 0 || read(fd, tail, 4) != 4 ||
+      memcmp(tail, bigbuf, 4) != 0) {
+    printf("%s: head content mismatch\n", s);
+    close(fd);
+    unlink("bigdisk");
+    exit(1);
+  }
+  if (lseek(fd, WRITES * CHUNK - 4, 0) != WRITES * CHUNK - 4 ||
+      read(fd, tail, 4) != 4 || memcmp(tail, bigbuf + CHUNK - 4, 4) != 0) {
+    printf("%s: tail content mismatch\n", s);
+    close(fd);
+    unlink("bigdisk");
+    exit(1);
+  }
+  close(fd);
+  if (unlink("bigdisk") < 0) {
+    printf("%s: unlink failed\n", s);
+    exit(1);
+  }
+  if (fsinfo(&after) < 0) {
+    printf("%s: fsinfo after failed\n", s);
+    exit(1);
+  }
+  if (after.free_blocks != before.free_blocks ||
+      after.free_inodes != before.free_inodes) {
+    printf("%s: leak free_blocks %lu -> %lu inodes %u -> %u\n", s,
+           before.free_blocks, after.free_blocks, before.free_inodes,
+           after.free_inodes);
+    exit(1);
+  }
+}
+
 // many creates, followed by unlink test
 void createtest(char *s) {
   int i, fd;
@@ -3127,6 +3196,7 @@ struct test slowtests[] = {
     {execout, "execout"},
     {diskfull, "diskfull"},
     {outofinodes, "outofinodes"},
+    {bigdisk, "bigdisk"},
 
     {0, 0},
 };

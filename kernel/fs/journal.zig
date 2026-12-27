@@ -43,6 +43,7 @@ var journal = struct {
     committing: bool, // in commit(), please wait
     dev: u32,
     fs_blocks: u32,
+    min_home_block: u32,
     header: Header,
 }{
     .lock = undefined,
@@ -52,6 +53,7 @@ var journal = struct {
     .committing = false,
     .dev = undefined,
     .fs_blocks = 0,
+    .min_home_block = 0,
     .header = Header{
         .n = 0,
         .block = @splat(0),
@@ -66,6 +68,9 @@ pub fn init(dev: u32, super_block: *fs.SuperBlock) void {
     journal.size = super_block.n_log;
     journal.dev = dev;
     journal.fs_blocks = super_block.size;
+    // Valid journal transactions only modify inode, bitmap and data blocks;
+    // never the boot block, superblock or the journal itself.
+    journal.min_home_block = super_block.inode_start;
     tryRecover();
 }
 
@@ -128,11 +133,20 @@ fn tryRecover() void {
     }
     const usable = journal.size - 1;
     if (journal.header.n > usable) @panic("corrupt journal header: too many blocks");
+    if (journal.min_home_block < 2 or journal.min_home_block >= journal.fs_blocks) {
+        @panic("corrupt journal header: bad home block range");
+    }
     var i: u32 = 0;
     while (i < journal.header.n) : (i += 1) {
         const blockno = journal.header.block[i];
-        if (blockno == 0 or blockno >= journal.fs_blocks) {
+        if (blockno < journal.min_home_block or blockno >= journal.fs_blocks) {
             @panic("corrupt journal header: block out of range");
+        }
+        var j: u32 = 0;
+        while (j < i) : (j += 1) {
+            if (journal.header.block[j] == blockno) {
+                @panic("corrupt journal header: duplicate block");
+            }
         }
     }
 
@@ -243,8 +257,6 @@ pub fn write(buf: *fs.Buffer) void {
     journal.lock.acquire();
     defer journal.lock.release();
 
-    if (journal.header.n >= @min(param.log_size, journal.size - 1))
-        @panic("Transaction too big");
     if (journal.outstanding == 0)
         @panic("Outside of transaction");
 
@@ -252,9 +264,13 @@ pub fn write(buf: *fs.Buffer) void {
     while (i < journal.header.n) : (i += 1) {
         if (journal.header.block[i] == buf.blockno) break; // log absorption
     }
-    journal.header.block[i] = buf.blockno;
     if (i == journal.header.n) { // Add new block to log?
+        // Check capacity only after absorption: re-writing a block that is
+        // already in a full log must not panic.
+        if (journal.header.n >= @min(param.log_size, journal.size - 1))
+            @panic("Transaction too big");
         buf.pin();
         journal.header.n += 1;
     }
+    journal.header.block[i] = buf.blockno;
 }

@@ -64,9 +64,15 @@ const int_buf_write_ready: u32 = 1 << 4;
 const int_buf_read_ready: u32 = 1 << 5;
 const int_error_summary: u32 = 1 << 15;
 
-// Enable/status mask matching the vendor BSP: command/data interrupts plus
-// their error counterparts.  Signal enable is kept 0 because we poll.
-const int_status_enable_mask: u32 = 0x027F_003B;
+// Enable command/data status bits plus all error status bits (bits 16..31
+// of the combined 32-bit SDHCI_INT_STATUS view).  Signal enable is kept 0
+// because this driver polls.
+const int_status_enable_mask: u32 = 0xffff_003b;
+
+// R1 card status error bits (SD Physical Layer spec): out-of-range, address,
+// block length, erase, WP, lock/unlock, COM CRC, illegal command, ECC, CC,
+// general error, CID/CSD overwrite, WP erase skip, erase reset, AKE seq.
+const r1_error_mask: u32 = 0xfff9_a008;
 
 // Software reset bits
 const reset_all: u8 = 0x01;
@@ -256,6 +262,8 @@ fn initSocPadsAndPower() void {
 }
 
 fn initSocPll() void {
+    // Stop the card clock before reprogramming the PLL/bypass mux.
+    wr16(reg_clock_control, 0);
     // Feed the SD controller from the 375 MHz PLL (FPLL / 4); clear the
     // 25 MHz XTAL bypass bit for controller 6.
     socWr32(sd_pll_reg, sd_pll_div_value);
@@ -275,16 +283,12 @@ fn applyVendorPhyAfterReset() void {
     wr32(vendor_phy_config, rd32(vendor_phy_config) | 1);
 }
 
-/// Vendor PHY defaults programmed at the end of host probe.
+/// Vendor PHY defaults programmed at the end of host probe.  Both CV180x
+/// and CV181x vendor drivers set MSHC_CTRL bits 1/8/9 for the DS/HS path.
 fn applyVendorPhyDefault() void {
-    if (platform.is_duo256) {
-        // CV181x: keep CLK_FREE bits as in the vendor BSP.
-        wr32(vendor_mshc_ctrl, rd32(vendor_mshc_ctrl) | (1 << 1) | (1 << 8) | (1 << 9));
-    } else {
-        wr32(vendor_mshc_ctrl, 2);
-    }
+    wr32(vendor_mshc_ctrl, rd32(vendor_mshc_ctrl) | (1 << 1) | (1 << 8) | (1 << 9));
     wr32(vendor_phy_tx_rx_dly, 0x0100_0100);
-    wr32(vendor_phy_config, 1);
+    wr32(vendor_phy_config, rd32(vendor_phy_config) | 1);
 }
 
 fn waitResetDone(mask: u8) bool {
@@ -296,15 +300,26 @@ fn waitResetDone(mask: u8) bool {
 }
 
 fn resetAll() bool {
+    // Match the vendor reset helper: mask interrupt enables around reset.
+    wr32(reg_normal_int_enable, 0);
+    wr32(reg_normal_int_signal, 0);
     wr8(reg_software_reset, reset_all);
     if (!waitResetDone(reset_all)) return false;
     applyVendorPhyAfterReset();
+    clearInterrupts();
+    wr32(reg_normal_int_enable, int_status_enable_mask);
+    wr32(reg_normal_int_signal, 0);
     return true;
 }
 
 fn softReset(mask: u8) void {
+    wr32(reg_normal_int_enable, 0);
+    wr32(reg_normal_int_signal, 0);
     wr8(reg_software_reset, mask);
     if (waitResetDone(mask)) applyVendorPhyAfterReset();
+    clearInterrupts();
+    wr32(reg_normal_int_enable, int_status_enable_mask);
+    wr32(reg_normal_int_signal, 0);
 }
 
 fn waitInhibit(timeout_us: u64) bool {
@@ -437,6 +452,10 @@ fn sendCommand(cmd: u8, arg: u32, flags: u16, resp: ?*u32) bool {
     return true;
 }
 
+fn r1Error(resp: u32) bool {
+    return (resp & r1_error_mask) != 0;
+}
+
 fn waitCardReady(timeout_us: u64) bool {
     const start = riscv.time.read();
     while (true) {
@@ -476,7 +495,7 @@ fn initCard() bool {
     var ready = false;
     const acmd_start = riscv.time.read();
     while (!timedOut(acmd_start, 1_000_000)) {
-        if (sendCommand(55, 0, cmd_resp_short | cmd_crc | cmd_index, &resp)) {
+        if (sendCommand(55, 0, cmd_resp_short | cmd_crc | cmd_index, &resp) and !r1Error(resp)) {
             if (sendCommand(41, 0x00ff_8000 | hcs, cmd_resp_short, &resp)) {
                 ocr = resp;
                 if (ocr & 0x8000_0000 != 0) {
@@ -498,16 +517,20 @@ fn initCard() bool {
     rca = rca_value;
 
     // CMD7: SELECT_CARD (R1b), wait until the card releases DAT0 busy.
-    if (!sendCommand(7, @as(u32, rca) << 16, cmd_resp_short | cmd_crc | cmd_index, null)) return false;
+    if (!sendCommand(7, @as(u32, rca) << 16, cmd_resp_short | cmd_crc | cmd_index, &resp)) return false;
+    if (r1Error(resp)) return false;
     delayUs(1000);
     if (!waitCardReady(200_000)) return false;
 
     // CMD16: SET_BLOCKLEN = 512.
-    if (!sendCommand(16, 512, cmd_resp_short | cmd_crc | cmd_index, null)) return false;
+    if (!sendCommand(16, 512, cmd_resp_short | cmd_crc | cmd_index, &resp)) return false;
+    if (r1Error(resp)) return false;
 
     // ACMD6: SET_BUS_WIDTH to 4-bit, then configure the host for 4 bits.
-    if (!sendCommand(55, @as(u32, rca) << 16, cmd_resp_short | cmd_crc | cmd_index, null)) return false;
-    if (!sendCommand(6, 2, cmd_resp_short | cmd_crc | cmd_index, null)) return false;
+    if (!sendCommand(55, @as(u32, rca) << 16, cmd_resp_short | cmd_crc | cmd_index, &resp)) return false;
+    if (r1Error(resp)) return false;
+    if (!sendCommand(6, 2, cmd_resp_short | cmd_crc | cmd_index, &resp)) return false;
+    if (r1Error(resp)) return false;
     delayUs(1000);
     wr8(reg_host_control, 0x02); // 4-bit bus, no DMA, default speed
     delayUs(1000);
@@ -546,6 +569,33 @@ fn transferSector(write: bool, lba: u32, data: []u8) bool {
     const flags: u16 = cmd_data | cmd_resp_short | cmd_crc | cmd_index;
     wr16(reg_command, (@as(u16, cmd) << 8) | flags);
 
+    // Wait for the R1 response and reject card-level errors (out of range,
+    // write protect, address/length errors, ...) before moving data.
+    const cmd_start = riscv.time.read();
+    var resp: u32 = 0;
+    while (true) {
+        const stat = rd32(reg_normal_int_status);
+        if (stat >> 16 != 0 or stat & int_error_summary != 0) {
+            softReset(reset_cmd | reset_data);
+            return false;
+        }
+        if (stat & int_cmd_complete != 0) {
+            resp = rd32(reg_response);
+            break;
+        }
+        if (timedOut(cmd_start, 200_000)) {
+            softReset(reset_cmd | reset_data);
+            return false;
+        }
+        delayUs(10);
+    }
+    // Clear only command-complete: buffer-ready may already be pending.
+    wr16(reg_normal_int_status, @truncate(int_cmd_complete));
+    if (r1Error(resp)) {
+        softReset(reset_cmd | reset_data);
+        return false;
+    }
+
     const ready_bit: u32 = if (write) int_buf_write_ready else int_buf_read_ready;
     const buf_bit: u32 = if (write) present_buf_write_enable else present_buf_read_enable;
     const start = riscv.time.read();
@@ -555,7 +605,6 @@ fn transferSector(write: bool, lba: u32, data: []u8) bool {
         const stat = rd32(reg_normal_int_status);
         if (stat >> 16 != 0 or stat & int_error_summary != 0) {
             softReset(reset_cmd | reset_data);
-            clearInterrupts();
             return false;
         }
 
@@ -582,7 +631,6 @@ fn transferSector(write: bool, lba: u32, data: []u8) bool {
         if (loaded and stat & int_xfer_complete != 0) break;
         if (timedOut(start, 300_000)) {
             softReset(reset_cmd | reset_data);
-            clearInterrupts();
             return false;
         }
         delayUs(20);
@@ -590,7 +638,12 @@ fn transferSector(write: bool, lba: u32, data: []u8) bool {
 
     clearInterrupts();
     if (!loaded) return false;
-    if (write and !waitCardReady(1_000_000)) return false;
+    if (write) {
+        // Transfer Complete precedes the card's programming-busy interval in
+        // some cards; give DAT0 a moment to assert before polling for ready.
+        delayUs(100);
+        if (!waitCardReady(1_000_000)) return false;
+    }
     return true;
 }
 
@@ -692,14 +745,43 @@ pub fn probeRoot() ?RootDisk {
 
     // Extra consistency checks before exposing the disk to the VFS: an
     // out-of-range journal header could otherwise replay onto arbitrary blocks
-    // during fs.init(), and a non-directory/free root inode breaks namei().
+    // during fs.init(), a corrupt root inode/root directory breaks namei(), and
+    // a corrupt metadata bitmap could let the allocator overwrite metadata.
     var journal_sector: [512]u8 = undefined;
     if (!readSector(p2.start_lba + 4, &journal_sector)) {
         log.warn("SD journal header read failed; using RAM disk", .{});
         return null;
     }
-    sdprobe.validateJournalHeader(&journal_sector, info.fs_blocks, param.log_size) catch |err| {
+    sdprobe.validateJournalHeader(
+        &journal_sector,
+        info.fs_blocks,
+        param.log_size,
+        info.inode_start,
+    ) catch |err| {
         log.info("SD journal header rejected ({s}); using RAM disk", .{@errorName(err)});
+        return null;
+    };
+
+    // The first bitmap block covers the whole metadata region (and the
+    // allocator must never hand out blocks 0..data_start-1).
+    const bitmap_lba_u64: u64 = p2_start + @as(u64, info.bitmap_start) * 2;
+    if (bitmap_lba_u64 + 2 > fs_end) {
+        log.info("SD bitmap block outside filesystem; using RAM disk", .{});
+        return null;
+    }
+    var bitmap_lba_u32: [2][512]u8 = undefined;
+    const bitmap_lba: u32 = @intCast(bitmap_lba_u64);
+    if (!readSector(bitmap_lba, &bitmap_lba_u32[0]) or
+        !readSector(bitmap_lba + 1, &bitmap_lba_u32[1]))
+    {
+        log.warn("SD bitmap read failed; using RAM disk", .{});
+        return null;
+    }
+    var bitmap_block: [layout.block_size]u8 = undefined;
+    @memcpy(bitmap_block[0..512], &bitmap_lba_u32[0]);
+    @memcpy(bitmap_block[512..1024], &bitmap_lba_u32[1]);
+    sdprobe.validateMetadataBitmap(&bitmap_block, info.data_start) catch |err| {
+        log.info("SD metadata bitmap rejected ({s}); using RAM disk", .{@errorName(err)});
         return null;
     };
 
@@ -715,10 +797,68 @@ pub fn probeRoot() ?RootDisk {
     }
     var root_inode: [layout.disk_inode_size]u8 = undefined;
     @memcpy(&root_inode, inode_sector[layout.disk_inode_size..][0..layout.disk_inode_size]);
-    sdprobe.validateRootInode(&root_inode, info.fs_blocks) catch |err| {
+    const root_info = sdprobe.validateRootInode(
+        &root_inode,
+        info.fs_blocks,
+        info.data_start,
+    ) catch |err| {
         log.info("SD root inode rejected ({s}); using RAM disk", .{@errorName(err)});
         return null;
     };
+
+    // Root directory first data block: check "." and ".." and entry inode
+    // bounds so a malformed root directory cannot be mounted.
+    const root_block_lba_u64: u64 = p2_start + @as(u64, root_info.first_block) * 2;
+    if (root_block_lba_u64 + 2 > fs_end) {
+        log.info("SD root directory block outside filesystem; using RAM disk", .{});
+        return null;
+    }
+    const root_block_lba: u32 = @intCast(root_block_lba_u64);
+    var root_dir_sectors: [2][512]u8 = undefined;
+    if (!readSector(root_block_lba, &root_dir_sectors[0]) or
+        !readSector(root_block_lba + 1, &root_dir_sectors[1]))
+    {
+        log.warn("SD root directory read failed; using RAM disk", .{});
+        return null;
+    }
+    var root_dir_block: [layout.block_size]u8 = undefined;
+    @memcpy(root_dir_block[0..512], &root_dir_sectors[0]);
+    @memcpy(root_dir_block[512..1024], &root_dir_sectors[1]);
+    sdprobe.validateRootDirBlock(&root_dir_block, info.n_inodes) catch |err| {
+        log.info("SD root directory rejected ({s}); using RAM disk", .{@errorName(err)});
+        return null;
+    };
+
+    // The root directory's first data block must be marked allocated.
+    const root_bitmap_blockno = root_info.first_block / layout.bitmap_bits_per_block;
+    if (root_bitmap_blockno == 0) {
+        sdprobe.validateBlockUsed(&bitmap_block, root_info.first_block) catch |err| {
+            log.info("SD root directory block not allocated ({s}); using RAM disk", .{@errorName(err)});
+            return null;
+        };
+    } else {
+        const root_bitmap_lba_u64: u64 = p2_start +
+            @as(u64, info.bitmap_start + root_bitmap_blockno) * 2;
+        if (root_bitmap_lba_u64 + 2 > fs_end) {
+            log.info("SD root bitmap block outside filesystem; using RAM disk", .{});
+            return null;
+        }
+        const root_bitmap_lba: u32 = @intCast(root_bitmap_lba_u64);
+        var root_bitmap_sectors: [2][512]u8 = undefined;
+        if (!readSector(root_bitmap_lba, &root_bitmap_sectors[0]) or
+            !readSector(root_bitmap_lba + 1, &root_bitmap_sectors[1]))
+        {
+            log.warn("SD root bitmap read failed; using RAM disk", .{});
+            return null;
+        }
+        var root_bitmap: [layout.block_size]u8 = undefined;
+        @memcpy(root_bitmap[0..512], &root_bitmap_sectors[0]);
+        @memcpy(root_bitmap[512..1024], &root_bitmap_sectors[1]);
+        sdprobe.validateBlockUsed(&root_bitmap, root_info.first_block) catch |err| {
+            log.info("SD root directory block not allocated ({s}); using RAM disk", .{@errorName(err)});
+            return null;
+        };
+    }
 
     log.info("SDHCI: persistent Vela root on p2 (LBA {x}, {d} blocks = {d} MiB, {d} inodes)", .{
         info.part_start,

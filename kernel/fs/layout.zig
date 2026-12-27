@@ -28,3 +28,8 @@ pub const inodes_per_block: u32 = block_size / disk_inode_size;
 pub const bitmap_bits_per_block: u32 = block_size * 8;
 
 pub const dir_size = 14;
+/// `struct dirent`: 2-byte inode number + 14-byte name.
+pub const dirent_size: u32 = 2 + dir_size;
+comptime {
+    if (dirent_size != 16) @compileError("update include/fs.h and mkfs/mkfs.c");
+}

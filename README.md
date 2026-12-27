@@ -108,7 +108,7 @@ OPTIMIZE=ReleaseSafe tools/test-qemu.sh                   # 测试 ReleaseSafe �
 zig test kernel/net/rndis.zig        # RNDIS 协议编解码（2 个测试）
 zig test kernel/net/ncm.zig          # CDC-NCM NTB16 编解码与通知包（3 个测试）
 zig test kernel/net/dhcp.zig         # DHCP DISCOVER/OFFER/REQUEST/ACK（1 个测试）
-zig test kernel/fs/sdprobe.zig       # SD p2 MBR/超级块/日志头/根 inode 校验（4 个测试）
+zig test kernel/fs/sdprobe.zig       # SD p2 MBR/超级块/日志/位图/根 inode/根目录校验（5 个测试）
 zig build ssh-host-test              # 原生主机 SSH 协议测试服务，监听 127.0.0.1:2222，root/milkv
 ```
 
@@ -151,8 +151,8 @@ zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe
 
 - 两个平台的 `Image` 都是 RISC-V Linux 风格平铺镜像：`0x80200000` 处 64 字节头（`code0 = jal x0,+64`、`RISCV\0\0\0` magic），入口 `0x80200040`，并含补零 BSS 与内嵌 4 MiB 根文件系统；`kernel.elf` 是同一内核 ELF，可 GDB 调试或 `bootelf`。
 - **FIT 压缩必须用 LZMA**：官方 Duo 64M V1.1.4 的 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`（V2 同样有 LZMA）；因此 `boot.sd` 的 `kernel-1` 使用与官方镜像相同格式的 LZMA（`LZMA_Alone`，props `0x5d`、dict `0x04000000`、未定长），已解压验证与 `Image` 完全一致。
-- Duo 64M 的内核只管理到 `0x83f40000`（`kernel/platform.zig` 中 `phy_stop`），不触碰顶部 `0xc0000` 的 C906L FreeRTOS 区，也不触碰低区 `0x80000000` 起的 OpenSBI/FSBL 保留区（SDK memmap 512 KiB；DTB memreserve V1 512 KiB / V2 256 KiB）；内核自身结束于 `0x80b2e340`，页分配器初始可管理 13,329 页（约 52.07 MiB；v1.0.0 为 0x80aae898 / 13,457 页）。
-- Duo 256M 的 `phy_stop` 提升到 `0x8fe00000`（官方 DTB `memory@80000000` 的 254 MiB 边界），顶部 `0x8fe00000..0x90000000` 的 2 MiB `fast_image` 区不触碰；内核自身结束于 `0x80b2e338`，页分配器初始可管理 62,161 页（约 242.82 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 DTB 里 `reserved-memory` 的 `cvifb`/`ion` 是 Linux 驱动的动态保留池描述，不是在启动前占用的固定物理区；本系统不运行这些驱动，固定保留区只有 `fast_image` 与低区 OpenSBI/FSBL。该 254 MiB 扩展尚未在 Duo 256M 实机验证。
+- Duo 64M 的内核只管理到 `0x83f40000`（`kernel/platform.zig` 中 `phy_stop`），不触碰顶部 `0xc0000` 的 C906L FreeRTOS 区，也不触碰低区 `0x80000000` 起的 OpenSBI/FSBL 保留区（SDK memmap 512 KiB；DTB memreserve V1 512 KiB / V2 256 KiB）；内核自身结束于 `0x80b30340`，页分配器初始可管理 13,327 页（约 52.06 MiB；v1.0.0 为 0x80aae898 / 13,457 页）。
+- Duo 256M 的 `phy_stop` 提升到 `0x8fe00000`（官方 DTB `memory@80000000` 的 254 MiB 边界），顶部 `0x8fe00000..0x90000000` 的 2 MiB `fast_image` 区不触碰；内核自身结束于 `0x80b30338`，页分配器初始可管理 62,159 页（约 242.81 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 DTB 里 `reserved-memory` 的 `cvifb`/`ion` 是 Linux 驱动的动态保留池描述，不是在启动前占用的固定物理区；本系统不运行这些驱动，固定保留区只有 `fast_image` 与低区 OpenSBI/FSBL。该 254 MiB 扩展尚未在 Duo 256M 实机验证。
 - Duo 64M 的 USB PHY/时钟/复位寄存器布局与 SG2002 相同（依据主线 Linux `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c`：`syscon+0x48`、`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18 清 0 选 FPLL 分频即 1500MHz/12=125MHz、/125=12MHz；`RST_USB=11`、`RST_COMBO_PHY0=58` 为 Linux `reset-simple` **active-low**：写 0 断言、写 1 释放）；DWC2 FIFO/端点驱动与 NCM/RNDIS、DHCP、SSH 全部复用同一实现。
 
 ### 2.3 Duo 256M 烧录 / 启动步骤（官方推荐）
@@ -250,7 +250,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 > - **Duo 256M 254 MiB 内存扩展**（`phy_stop=0x8fe00000`，保留顶部 2 MiB fast_image）：构建/边界校验通过，尚未实机运行；Duo 64M 的 `phy_stop` 保持 `0x83f40000`。
 > - **文件系统 v2**（68 字节 `dinode`/15 inodes per block、双级间接、128 块日志/160 块缓存）：已在 QEMU `qemu` / `qemu-ramdisk` 与 `usertests` 中验证；不兼容旧版镜像 layout，SD 卡 p2 需用新工具重新生成。
 >
-> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net）；`tools/test-qemu.sh` 15 组端到端测试（exec/pty、并发 SSH sessions、shell 行编辑与语法、SFTP/legacy SCP、rekey、`-L/-R` 转发、`vela-top`/`vela-ed`）以及 `usertests`（含 PTY/rename/loopback）在 Debug 与 ReleaseSafe 均通过；NCM/RNDIS/DHCP、`sdprobe` 单元测试与 `ssh-host-test` 通过。`main` 的 PTY/新 shell/SSH 扩展/原生工具尚未在 Duo 实机上验证。
+> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net）；`tools/test-qemu.sh` 15 组端到端测试（exec/pty、并发 SSH sessions、shell 行编辑与语法、SFTP/legacy SCP、rekey、`-L/-R` 转发、`vela-top`/`vela-ed`）以及 `usertests`（含 PTY/rename/loopback）在 Debug 与 ReleaseSafe 均通过；768 MiB 文件系统另验证只读首启、断电重启持久化、日志回放与 `usertests bigdisk` 9000 块多图回收；NCM/RNDIS/DHCP、`sdprobe`（5 组）单元测试与 `ssh-host-test` 通过。`main` 的 PTY/新 shell/SSH 扩展/原生工具尚未在 Duo 实机上验证。
 
 ---
 
@@ -418,7 +418,7 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 
 - `tools/test-qemu.sh`（默认 Debug）覆盖 15 组端到端 SSH/scp/sftp 测试并通过：exec、交互 pty、连续连接、并发 SSH sessions（一个会话保持时并行建立第二/第三个会话）、常用命令、错误密码拒绝与重连、shell 语法/变量/重定向/`/dev/null`、PTY 行编辑/补全/别名/退出码、现代 SFTP `scp` + `sftp` 批处理、legacy `scp -O` 文件/递归上传下载、客户端 RekeyLimit 与服务端 >1 MiB rekey、`ssh -L`/`ssh -R` 转发、`vela-top`/`vela-ed` 渲染与保存；`PLATFORM=qemu-sbi`、`PLATFORM=qemu-ramdisk` 与 `OPTIMIZE=ReleaseSafe`（qemu）同样全套通过。另在 QEMU 手工验证 6 路并发 SSH sessions，以及 kill 一个 worker 后父进程日志 `sshd: worker ... exited; restarting` 且新连接正常。
 - xv6 `usertests -q` 在 Debug 与 ReleaseSafe 构建均 **ALL TESTS PASSED**；新增并覆盖 `ptytest`、`renamelseektest`、`loopbacktest`（含 TCP 主动连接、回环与 `shutdown(SHUT_WR)` 半关闭），原有进程/VM/文件系统/管道测试（含 `bigargtest`、`pipe1`、`sbrkbugs` 等）全部通过。
-- `zig build ssh-host-test` 构建通过，主机原生服务用 OpenSSH 实测 exec 与 `scp`（SFTP）上传通过；`zig test kernel/net/rndis.zig`、`ncm.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig` 全部通过。
+- `zig build ssh-host-test` 构建通过，主机原生服务用 OpenSSH 实测 exec 与 `scp`（SFTP）上传通过；`zig test kernel/net/rndis.zig`、`ncm.zig`、`dhcp.zig`、`kernel/fs/sdprobe.zig`（5 组）全部通过。
 - 原生工具：`user/vela-top`（约 101 KiB）与 `user/vela-ed`（约 145 KiB）均为 `ReleaseSafe`、stripped、soft-float RISC-V ELF，打包进 `fs.img`；QEMU 中验证 `vela-top --version/--help/--once --no-color` 与交互进入/退出（alt screen、`h` 帮助、`q` 退出），`vela-ed` 打开文件、插入文本、`:wq` 经 rename 保存且内容一致。
 - `tools/test-qemu.sh` 中的 1.45 MiB `cat sshd ×8` 服务端 rekey 传输在 6 秒内字节一致（3840 字节管道 + 64 帧收包队列修复后）；`ssh -L/-R` 通过真实 QEMU slirp hostfwd 与主机 echo 服务端验证。
 - `zig build duo-image -Dplatform=duo64/duo256 -Doptimize=ReleaseSafe` 重新构建通过，并用 `dumpimage -l` 校验：`boot.sd` 均为 LZMA `kernel-1`、配置名（Duo 64M 含 V1/V2 双配置，Duo 256M 单配置）和 `fdt-1/fdt-2` SHA-256 与 `tools/*.dtb` 一致（产物大小与最新内存布局已同步到构建产物小节）。
@@ -434,7 +434,7 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 - **QEMU slirp `hostfwd`**：极快速连续重连（毫秒级）可能触发 slirp 端口回收延迟；`tools/test-qemu.sh` 在独立连接间保留 1 秒间隔，并用独立的 setsid 进程组清理后台 `ssh -L/-R`，真实 USB 网卡不经过 slirp。
 - **原生工具边界**：`vela-top` 仅基于 `meminfo/procinfo/fsinfo` 采样，CPU 占用由 10 ms tick 近似、多核显示为系统平均，不提供 loadavg、网络吞吐、磁盘 I/O 字节计数、GPU/温度等面板；`vela-ed` 为单文件终端编辑器（核心 Vim 风格模态编辑、语法高亮、撤销、Unicode、`:w`/`:q`/`:wq` 等，无需 libc），不提供完整 Vim 插件/外部命令/多窗口。二者为 3 页用户栈与软件浮点编译（内核不启用/保存用户 FPU），内存分配通过 `sbrk` 空闲链表；受 3 页栈限制，避免在栈上放大数组（已移到模块全局）。
 - **根文件系统默认位于 RAM**：默认重启后修改丢失（`ramdisk` 约 4 MiB BSS + 4 MiB rodata；`vela-top`/`vela-ed`/`scp` 内置使 `fs.img` 更满，但仍为 4 MiB 固定镜像）。可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像；SDHCI 实机读写尚未验证，且无加密/权限隔离/fsck，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
-- **CPU 核数限制**：Duo 64M 的第二颗 C906L 运行 vendor FreeRTOS（`fast_image`），Duo 256M 的另一核是 ARM Cortex-A53；本系统在真实板卡上只使用主 C906（hart 0），QEMU M-mode 通过 `-smp 3` 支持多 hart 调度；可用内存：Duo 64M 初始约 52.57 MiB、Duo 256M 初始约 243.32 MiB，QEMU 128 MiB。
+- **CPU 核数限制**：Duo 64M 的第二颗 C906L 运行 vendor FreeRTOS（`fast_image`），Duo 256M 的另一核是 ARM Cortex-A53；本系统在真实板卡上只使用主 C906（hart 0），QEMU M-mode 通过 `-smp 3` 支持多 hart 调度；可用内存：Duo 64M 初始约 52.06 MiB、Duo 256M 初始约 242.81 MiB，QEMU 128 MiB。
 - **网络子集**：无 DHCP 客户端、无路由转发/NAT、无 IP 分片/乱序重组、无 UDP socket API（UDP 仅用于内核 DHCP 服务器）、无窗口缩放、无拥塞控制；TCP 校验和/长度异常包丢弃，无 SACK/时间戳等扩展；回环仅将 `127/8` 归一为本机地址，端口转发目标限制为 IPv4 字面量或 `localhost`。
 - **官方差异**：本系统不运行官方 Linux rootfs/内核，仅替换 `boot.sd` 并复用官方 FSBL/OpenSBI/U-Boot；详见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。
 

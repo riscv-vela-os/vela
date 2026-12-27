@@ -75,7 +75,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 - `kernel/memlayout.zig`：QEMU UART/virtio/PLIC/CLINT；CV1800B/SG2002 UART0(0x04140000)、DWC2(0x04340000)、SDHCI(0x04310000)、top syscon(0x03000000, 0x4000 映射覆盖 PHY/时钟门控/复位控制器/pinmux/PLL)、PLIC(0x70000000)、CLINT(0x74000000)。
 - 内核直接映射：
   - `[kernel_base, etext)`：RX（代码/只读数据）；
-  - `[etext, phy_stop)`：RW。`phy_stop` 按平台取值：QEMU 为 `0x88000000`（128 MiB）；**Duo 64M 为 `0x83f40000`**（63.25 MiB；排除顶部 `0x83f40000..0x84000000` 的 C906L FreeRTOS `fast_image` 与低 512 KiB 的 OpenSBI 保留区），内核结束于 `0x80b2e340`，初始空闲 13,329 页（约 52.07 MiB；v1.0.0 为 0x80aae898 / 13,457 页）；**Duo 256M 为 `0x8fe00000`**（官方 DTB `memory@80000000` 的 254 MiB 边界；顶部 `0x8fe00000..0x90000000` 的 2 MiB RTOS `fast_image` 不触碰；低区 512 KiB 为 OpenSBI/FSBL），内核结束于 `0x80b2e338`，初始空闲 62,161 页（约 242.82 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 Duo256 DTB 的 `reserved-memory` `cvifb`/`ion` 节点是 Linux 驱动动态保留池描述（无固定 `reg`），本系统不运行这些驱动，不占用固定物理地址；
+  - `[etext, phy_stop)`：RW。`phy_stop` 按平台取值：QEMU 为 `0x88000000`（128 MiB）；**Duo 64M 为 `0x83f40000`**（63.25 MiB；排除顶部 `0x83f40000..0x84000000` 的 C906L FreeRTOS `fast_image` 与低 512 KiB 的 OpenSBI 保留区），内核结束于 `0x80b30340`，初始空闲 13,327 页（约 52.06 MiB；v1.0.0 为 0x80aae898 / 13,457 页）；**Duo 256M 为 `0x8fe00000`**（官方 DTB `memory@80000000` 的 254 MiB 边界；顶部 `0x8fe00000..0x90000000` 的 2 MiB RTOS `fast_image` 不触碰；低区 512 KiB 为 OpenSBI/FSBL），内核结束于 `0x80b30338`，初始空闲 62,159 页（约 242.81 MiB；v1.0.0 为 0x80aae888 / 62,289 页）。官方 Duo256 DTB 的 `reserved-memory` `cvifb`/`ion` 节点是 Linux 驱动动态保留池描述（无固定 `reg`），本系统不运行这些驱动，不占用固定物理地址；
   - MMIO 设备页单独映射；
   - trampoline 页映射在最高虚拟地址，用户 trapframe 在其下方；每进程内核栈 4 页 + 1 页 guard（`kernel_stack_pages=4`），启动栈 16 KiB/CPU。
 - 每进程用户栈默认 3 页（`include/param.h USERSTACK=3`，`kernel/param.zig user_stack=3`）：Zig `ReleaseSafe` 编译的 `sshd` 在 Ed25519 签名栈帧下实测峰值约 8.5 KB（2 页 8 KB 会踩入 guard page）；4 页则会让 xv6 `usertests bigargtest` 失败（该测试依赖 31×400 字节参数放不进用户栈而 exec 失败）；3 页（12 KB）同时满足两者。
@@ -92,7 +92,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 
 ## 4. 文件系统与设备
 
-- 根文件系统是 xv6 日志 FS（块大小 1024；默认内嵌镜像 `FSSIZE=4096`，4 MiB）。`mkfs/mkfs.c` 对任意路径参数取 basename，因此可直接接受 Zig 构建缓存中的生成文件；构建图通过 `addRunArtifact(mkfs)` + `addFileArg` 追踪每个用户程序，避免镜像缓存陈旧。设置 `VELA_MKFS_SIZE` / `VELA_MKFS_INODES` 可生成持久化 SD 大镜像（上限 786432 块 = 768 MiB，默认 4096 inode）。
+- 根文件系统是 xv6 日志 FS（块大小 1024；默认内嵌镜像 `FSSIZE=4096`，4 MiB）。`mkfs/mkfs.c` 对任意路径参数取 basename，因此可直接接受 Zig 构建缓存中的生成文件；构建图通过 `addRunArtifact(mkfs)` + `addFileArg` 追踪每个用户程序，避免镜像缓存陈旧。设置 `VELA_MKFS_SIZE` / `VELA_MKFS_INODES` 可生成持久化 SD 大镜像（上限 786432 块 = 768 MiB，默认 4096 inode）；`VELA_MKFS_DEVTMP=1` 会预创建 `/console`、`/dev`、`/dev/null`，使持久化镜像首次启动不写卡。
 - **文件系统 v2 布局**（`kernel/fs/layout.zig` 为常量来源，C 侧 `include/fs.h`/`mkfs/mkfs.c` 同步）：
   - `struct dinode` 68 字节：4×u16 头 + u32 size + `NDIRECT=12` 直接指针 + 1 个单级间接 + 1 个双级间接；每 1 KiB 块 `IPB = 15`（块尾 4 字节填充）；
   - 单文件最大 `12 + 256 + 256×256 = 65,804` 块 ≈ 64.26 MiB；`bmap`/`truncate` 支持双级间接的分配/回收，buf 锁顺序固定为根块→叶块；
@@ -102,7 +102,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 - `driver/disk.zig` 按平台在 `virtio_disk.zig`、可选 `sdhci.zig` 与 `ramdisk.zig` 间分发：
   - `virtio_disk.zig`：QEMU `qemu`/`qemu-sbi` 块设备；
   - `sdhci.zig`：Duo 64M/256M 上电后探测 microSD 的 MBR 分区 2；按平台选 CV180x/CV181x pinmux 偏移、配置 3.3V 电源开关/375 MHz PLL/vendor PHY，初始化卡到 4-bit、默认速度（约 23.4 MHz），仅用 512 字节单块 PIO（无 DMA/中断）；每次传输以自旋锁串行并带超时，失败安全回退；
-  - `sdprobe.zig`：无内核依赖的 MBR/超级块/日志头/根 inode 校验（`zig test kernel/fs/sdprobe.zig` 可在主机运行）：校验 `0x55AA`、p2 存在/范围、magic、size、n_log==128、inode 块数、日志起始块、位图起始块、`n_blocks` 计数、`bitmap_blocks + 8 <= log_size` 的大文件释放日志安全约束；再读取日志头扇区校验 `n <= 127` 与每个日志块号在 `1..fs_blocks-1` 内，并读取 inode 1 校验根目录 type/nlink/size/首直接块合法；任何不匹配（含官方 ext4 p2）均返回 null 并回退；`journal.tryRecover()` 自身也再次检查日志头范围后才回放；
+  - `sdprobe.zig`：无内核依赖的 MBR/超级块/日志/位图/根 inode/根目录校验（`zig test kernel/fs/sdprobe.zig` 可在主机运行，5 组测试）：校验 `0x55AA`、p2 存在/范围、magic、size、n_log==128、inode 块数、日志/inode/位图起始块与边界、`n_blocks` 计数、`bitmap_blocks + 8 <= log_size`；日志头校验 `n <= 127`、home block 位于 `inode_start..fs_blocks-1` 且不得重复；元数据位图 0..data_start-1 必须已置位；根 inode 校验 type/major/minor/nlink/16 字节对齐大小/单文件上限/全部 14 个块指针在数据区且去重；再读根目录首块校验 `.`/`..` 与非空目录项 inode 范围、根目录块在位图中已分配；任何不匹配（含官方 ext4 p2）均返回 null 并回退；`journal.tryRecover()` 自身也再次检查日志头范围/元数据目标/重复块，`journal.write` 先吸收重复块再检查容量；
   - `ramdisk.zig`：`@embedFile("ramdisk")` 把 `fs.img` 嵌入 `.rodata`，`init()` 复制到可写 `.bss` 数组；读写块设备直接内存拷贝；重启丢失修改。`fsinfo()` 的 `flags` bit0 区分 `sd0` / `ramfs`。
   - 持久化镜像生成/烧录与安全边界见 [PERSISTENT_SD.md](PERSISTENT_SD.md)；默认发布镜像的 p2 仍是官方 ext4，不会被修改。
 - 文件抽象 `fs.File` 的类型扩展为 `none|pipe|inode|device|socket|tty`；`read`/`write`/`close` 将 socket 请求转交 `net.socketRead/socketWrite/close`，PTY 请求转交 `tty.zig`。`dup`/`fork` 通过 File 引用计数共享 socket；`File.alloc()` 在复用槽位时完整重置所有字段（含 `nonblocking`），避免继承旧可读写标志或指针。
@@ -232,5 +232,5 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
    - `vela-top`/`vela-ed` 版本/帮助/渲染/交互退出与 `:wq` 保存。
 3. xv6 `usertests -q`（Debug/ReleaseSafe）：完整进程/VM/文件系统/管道回归，并含 `ptytest`、`renamelseektest`、`loopbacktest`（主动 connect、回环数据、`shutdown(SHUT_WR)` 半关闭）；`USERSTACK=3` 同时满足 `bigargtest` 与 `sshd` 栈峰值。另手工验证 6 路并发 SSH 会话，以及用 `kill` 终止一个 worker 后父进程日志 `sshd: worker ... exited; restarting` 且服务自动恢复。
 4. 单元测试：`zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig` / `kernel/fs/sdprobe.zig`（RNDIS/NCM/DHCP/SD 探测）。
-5. 文件系统/持久化：`tools/make_persistent_sd.py` 生成 768 MiB 镜像与 MBR/p1 不变补丁测试；SDHCI 真机读写与 Duo 256M 254 MiB 内存扩展仍待实机（见 `PERSISTENT_SD.md`、`DUO256.md`）。
+5. 文件系统/持久化：`tools/make_persistent_sd.py` 生成 768 MiB 镜像（含预建 `/console`、`/dev`、`/dev/null`）并复核超级块/日志/位图/根 inode/根目录；`--base/--out` 校验 MBR/p1 不变；QEMU 已覆盖 768 MiB 只读首启、断电重启持久化、日志回放与大文件多图回收（`usertests bigdisk`）；SDHCI 真机读写与 Duo 256M 254 MiB 内存扩展仍待实机（见 `PERSISTENT_SD.md`、`DUO256.md`）。
 6. 硬件：按 `docs/DUO64.md`、`docs/DUO256.md` 清单验证；`duo-image` 的 FIT 结构/配置名/DTB 哈希/LZMA 内容用 `dumpimage`/解包校验。上述新 SSH/shell/工具功能在实机上均未验证。
