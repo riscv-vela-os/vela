@@ -44,19 +44,21 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
   （freestanding xv6 用户程序无 libc stack canary）或 W^X 强化。
 - **USB/DHCP**：板端在 `192.168.42.1/24` 上运行 DHCP 服务器且不提供路由/DNS；同一 USB 链路上的
   主机都在同一二层广播域内，请仅连接可信主机。
-- **硬件验证**：截至 v1.0.0，Milk-V Duo 64M（CV1800B）仅实机验证过 FIT 启动、蓝灯心跳、DWC2/CDC-NCM
-  枚举（macOS）、DHCP 与旧版 SSH 登录；**Milk-V Duo 256M（SG2002）尚未在实机上验证**，且串口、Linux/Windows
-  主机、RNDIS 模式未在实机验证中覆盖。`main` 新增的 **PTY/新 shell/行编辑**、**SSH rekey/SFTP/legacy SCP/端口转发**、
-  **`vela-top`/`vela-ed` 原生工具**与 **Duo 256M 254 MiB 内存扩展**均**尚未在真机验证**（已在 QEMU/主机测试回归）；**SDHCI 持久化 p2 根文件系统**已在 Duo 64M 实机验证读写与断电持久化（Duo 256M 待验证），文件系统 v2（68B dinode/双级间接/128 块日志）与写事务串行化已由 QEMU 及 Duo 64M 实机 `writebig` 覆盖。
+- **硬件验证**：截至 v1.1.0，Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、DWC2/CDC-NCM
+  枚举（macOS）、DHCP、SSH 登录/exec、`vela-httpd` `/health`/`/api/status` 以及 **SDHCI 持久化 p2 根盘**（读写、断电重启持久化、`usertests writebig` 回收）；**Milk-V Duo 256M（SG2002）尚未实机验证**，串口、Linux/Windows
+  主机、RNDIS 模式、PTY 行编辑、SSH rekey/SFTP/legacy SCP/端口转发与 `vela-top`/`vela-ed` 交互也仍主要由 QEMU/主机回归覆盖，尚未逐项实机验证。Duo 256M 254 MiB 内存扩展尚未实机运行；文件系统 v2（68B dinode/双级间接/128 块日志）与写事务串行化已由 QEMU 及 Duo 64M 实机 `writebig` 覆盖。
   共享代码中仍可能存在未发现的缺陷，尤其是在未覆盖的硬件与主机组合上。不要将本系统用于依赖安全隔离或高可用性的场景。
 - **Duo 64M 内存边界**：CV1800B 顶部 `0x83f40000..0x84000000` 是 C906L FreeRTOS 保留区；内核
   `phy_stop=0x83f40000` 刻意不管理该区。Duo 256M 顶部 `0x8fe00000..0x90000000`（2 MiB）是 RTOS
   `fast_image` 保留区；`phy_stop=0x8fe00000` 刻意不管理该区。若自行修改内存边界常量，可能破坏协处理器系统。
-- **持久化根文件系统（可选）**：`tools/make_persistent_sd.py` 会把 p2 写成 Vela 文件系统（会覆盖该分区原有
-  ext4 rootfs，只应在备份后的新镜像/备用卡上使用）；SD 卡数据**无加密、无文件权限隔离、无 fsck、无写保护**，
-  所有文件以 root 可读写。挂载前虽校验 MBR/超级块/日志头/元数据位图/根 inode/根目录首块，但不是完整 fsck，
-  其余目录/文件/日志数据没有校验和；挂载期间拔卡/介质错误会导致内核 panic（无热插拔恢复）。卡片丢失即数据丢失；
-  不要把密钥、密码或个人敏感数据放在 p2。默认官方 ext4 p2 不会被改写，校验失败会回退 RAM 盘。
+- **持久化根文件系统**：v1.1.0 Duo 64M 持久化整卡镜像（`vela-duo64-v1.1.0.img.zip`）预置 768 MiB Vela p2
+  根文件系统（会替换官方 ext4 rootfs；如需保留官方 p2 请用 `-ramdisk` 镜像）；`tools/make_persistent_sd.py` 同样会
+  覆盖 p2，只应在备份后的新镜像/备用卡上使用。SD 卡数据**无加密、无文件权限隔离、无 fsck、无写保护**，所有文件以
+  root 可读写。挂载前虽校验 MBR/超级块/日志头/元数据位图/根 inode/根目录首块，但不是完整 fsck，其余目录/文件/日志
+  数据没有校验和；挂载期间拔卡/介质错误会导致内核 panic（无热插拔恢复）。卡片丢失即数据丢失；不要把密钥、密码或
+  个人敏感数据放在 p2。官方 ext4 p2 / 校验失败的 p2 会回退 RAM 盘。
+- **`vela-httpd` 示例**：单进程、无 libc/无堆、4 客户端上限，提供未认证的 HTTP 状态接口（`/`、`/health`、`/api/status`），
+  无 TLS/访问控制/配额；默认不自动启动，包含在 Duo64 持久化镜像中。启动后仅应绑定可信网络，不要暴露到不可信网络。
 - **USB 网卡同网段**：Duo 64M / Duo 256M 默认均为 `192.168.42.1/24` 且运行 DHCP；不要把 USB 网卡
   桥接到不可信网络，也不要在同一主机上同时无隔离地连接两块板卡。
 
@@ -86,14 +88,15 @@ Vela 是一个用于教学、实验与个人调试的 RISC-V 操作系统（Milk
 ## 安全使用建议
 
 1. 仅在可信 USB 主机或本机 QEMU 调试环境中运行；不要把 USB 网卡加入桥接网络或做端口映射到公网。
-2. 只从官方仓库 Releases 下载预构建镜像并核对 `SHA256SUMS`；整卡镜像包含官方 Milk-V 基础镜像中的
-   `fip.bin` 与未挂载的 p2 rootfs，烧录前确认来源可信。
+2. 只从官方仓库 Releases 下载预构建镜像并核对 `SHA256SUMS`；整卡镜像包含 Milk-V 固件 `fip.bin`、
+   官方 p2 rootfs（`-ramdisk`/Duo256 镜像）或预置 Vela 持久 p2（Duo64 持久镜像），烧录前确认来源可信。
+   Duo64 持久镜像会替换 p2，`-ramdisk` 镜像保留官方 p2。
 3. 在任何共享环境使用前，修改 `user/sshd.zig` 的 `sshd_password` 与 `user/sshlib.zig` 的
    `HOST_KEY_SEED`，并重新构建、烧录 `boot.sd`。
 4. 不需要 SSH 时，可在构建中移除 `sshd`（或禁止 `init` 启动它），仅保留串口控制台。
-5. 不要把板端当作可信存储：默认根文件系统位于 RAM，掉电即丢失；可选的 SD 持久根文件系统同样没有
-   磁盘加密/完整性校验/权限隔离（SDHCI 已在 Duo 64M 实机验证，Duo 256M 待验证）。不要在 p2 保存敏感数据；用
-   `tools/make_persistent_sd.py` 前备份整卡，确认目标设备/镜像无误（脚本本身拒绝覆盖 `--base`，只写新 `--out`）。
+5. 不要把板端当作可信存储：默认/RAM 根文件系统掉电即丢失；v1.1.0 Duo 64M 持久化整卡镜像与自定义 SD 持久根文件系统
+   同样没有磁盘加密/完整性校验/权限隔离（SDHCI 在 Duo 64M 实机验证，Duo 256M 待验证）。不要在 p2 保存敏感数据；烧录
+   持久化整卡镜像或运行 `tools/make_persistent_sd.py` 前备份整卡，确认目标设备/镜像无误（脚本本身拒绝覆盖 `--base`，只写新 `--out`）。
 6. 不需要远程转发或文件传输时，不要把板端 SSH/转发端口暴露给不可信网络；端口转发可让被认证客户端
    以板端为跳板访问相邻网络，SFTP/SCP 可读写整个 `root` 文件系统。启用 `sshd` 前请评估网络隔离，
    并在共享环境前自行移除/裁剪相应功能或将板端置于可信 USB 直连网络。

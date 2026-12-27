@@ -1,10 +1,10 @@
 # 对照 Milk-V Duo（64M / 256M）官方文档的合规性排查
 
-排查日期：2026-12-24（Duo 64M 补充：2026-12-25；实机验证更新：2026-12-26）。
+排查日期：2026-12-24（Duo 64M 补充：2026-12-25；实机验证更新：2026-12-26/27；v1.1.0 发布更新：2026-12-27）。
 
-> **实机验证更新（2026-12-26）**：Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、macOS CDC-NCM 枚举（`0525:a4a1`）、NCM 控制/通知、DHCP 与 SSH 登录；Linux/Windows 主机、串口、RNDIS 及 Milk-V Duo 256M（SG2002）尚未实机验证。发布镜像与烧录说明见 [FLASHING.md](FLASHING.md) 与 GitHub Releases。
+> **实机验证更新（2026-12-26/27）**：Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、macOS CDC-NCM 枚举（`0525:a4a1`）、NCM 控制/通知、DHCP、SSH 登录/exec、`vela-httpd` 基础端点与 **SDHCI p2 持久根盘**（读写、断电持久化、`usertests writebig` 回收）；Linux/Windows 主机、串口、RNDIS、PTY/行编辑、SSH rekey/SFTP/SCP/转发、`vela-top`/`vela-ed` 交互及 Milk-V Duo 256M（SG2002）尚未实机验证。发布镜像与烧录说明见 [FLASHING.md](FLASHING.md) 与 GitHub Releases。
 >
-> **`main` 开发分支新增**：Duo 256M 的 `phy_stop` 扩展到官方 DTB 的 254 MiB 边界 `0x8fe00000`（顶部 2 MiB `fast_image` 仍保留，待实机验证）；可选 SDHCI p2 持久根文件系统（`tools/make_persistent_sd.py`，默认官方 ext4 p2 不改写，探测失败回退 RAM 盘；**Duo 64M 已实机验证读写与断电持久化，Duo 256M 待验证**）；文件系统 v2（68B dinode、双级间接单文件约 64 MiB、128 块日志、串行化写事务，QEMU/Duo64 实机已覆盖）。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
+> **v1.1.0 发布内容**：Duo 64M 持久化整卡镜像（p2 预置 Vela 768 MiB 持久 FS）与保留官方 ext4 p2 的 `-ramdisk` 镜像；Duo 256M 整卡镜像（基于官方 V2.0.1，保留官方 fip/p2）；SDHCI p2 持久根文件系统（`tools/make_persistent_sd.py`，挂载前校验 MBR/超级块/日志/位图/根 inode/根目录，失败回退 RAM 盘；**Duo 64M 已实机验证，Duo 256M 待验证**）；Duo 256M `phy_stop=0x8fe00000` 扩展到 254 MiB 边界（顶部 2 MiB `fast_image` 保留，待实机验证）；文件系统 v2（68B dinode、双级间接单文件约 64 MiB、128 块日志、串行化写事务，QEMU/Duo64 实机已覆盖）。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
 
 依据以下官方资料：
 
@@ -22,7 +22,7 @@
 | 项目 | 官方标准 / 文档描述 | 本项目处理 | 状态 |
 |---|---|---|---|
 | 目标镜像/核心 | Duo 256M (SG2002) 使用 SDK v2 RISC-V 镜像（`milkv-duo256m-musl-riscv64-sd`），默认从 RISC-V 核（C906）启动；短接 pin 35 (Boot-Switch) 到 GND 会切到 ARM Cortex-A53，启动日志首字符 `C.` 表示 RISC-V、`B.` 表示 ARM | 仅支持 RISC-V C906 主核（hart 0）；要求 pin 35 保持断开（默认 RISC-V，日志以 `C.` 开头） | 符合（文档已注明） |
-| 启动介质 | microSD 卡 > 1 GB；官方镜像分区：p1 FAT32 128 MB boot（可启动，含 `fip.bin`、`boot.sd`），p2 ext4 rootfs（可扩展） | 以官方 Duo 256M RISC-V SD 卡为基础，不替换 `fip.bin` 和 rootfs；只替换 p1 FAT 中的 `boot.sd`（原文件备份） | 符合 |
+| 启动介质 | microSD 卡 > 1 GB；官方镜像分区：p1 FAT32 128 MB boot（可启动，含 `fip.bin`、`boot.sd`），p2 ext4 rootfs（可扩展） | Duo 256M 与 Duo 64M `-ramdisk` 整卡镜像以官方镜像为基础，不替换 `fip.bin` 和 rootfs（Duo 64M 使用已验证可启动的 `fip.bin` 变体），只替换 p1 FAT 中的 `boot.sd`；Duo 64M 默认持久化整卡镜像会把 p2 替换为 Vela 768 MiB 持久 FS（显式可选资产，MBR/p1 保持） | 符合 |
 | 引导链 | BootROM → `fip.bin` 中的 FSBL → OpenSBI → U-Boot；U-Boot 默认 `bootcmd=run sdboot`，从 FAT 加载 `boot.sd` 到 `0x81400000`，执行 `bootm ${uImage_addr}#config-sg2002_milkv_duo256m_musl_riscv64_sd` | `zig build duo-image` 生成 `boot.sd` FIT 镜像：配置名 `config-sg2002_milkv_duo256m_musl_riscv64_sd`，kernel 类型 `kernel/riscv/linux`，**LZMA** 压缩（与官方镜像一致），`load/entry=0x80200000`，crc32 校验；FDT 类型 `flat_dt`，sha256 校验；默认配置名正确；`CONFIG_SYS_BOOTM_LEN=64 MiB` 足以容纳 8.95 MB 内核 | 已对齐（FIT 已用 U-Boot `dumpimage -l`、LZMA 解压与解包校验） |
 | 内核镜像格式 | 官方 FIT 内为 Linux Image，load/entry 0x80200000 | 我们的 `Image` 在 0x80200000 放 64 字节 RISC-V Image 头（`code0 = jal x0,+64`、magic `RISCV\0\0\0` + `RSC\x05`、`text_offset=0x200000`、`image_size`），`_entry` 位于 0x80200040，BSS 以 0 补齐并包含在 `image_size` 内 | 符合 |
 | device tree | U-Boot `bootm` 需要合法 FDT 并做 fixup | FIT 内置官方 v2.0.1 `boot.sd` 中提取的 Duo 256M DTB（`tools/duo256m.dtb`）；内核当前不解析 FDT，板级参数编译期确定 | 满足 U-Boot 要求（DTB 仅用于 bootm/FDT 传递） |
@@ -43,7 +43,7 @@
 | 内存边界 | 官方 DTB `memory@80000000` 为 `0x80000000..0x83f40000`（63.25 MiB）；顶部 `0x83f40000..0x84000000`（`0xc0000`）为 C906L FreeRTOS `fast_image`；`0x80000000` 起 512 KiB 为 OpenSBI 保留 | `phy_stop=0x83f40000`，页分配器仅管理内核 `end=0x80b30340` 到 `0x83f40000`（初始 13,327 页，约 52.06 MiB；v1.0.0 为 13,457 页）；绝不触碰 FreeRTOS/OpenSBI 区 | 已对齐（实机内存/RTOS 共存待验证） |
 | 推荐镜像 | 官方文档建议 Duo 64M 使用 V1 SDK（`milkv-duo-sd-v1.1.4.img`）；V2 SDK 也有 `milkv-duo-musl-riscv64-sd_v2.0.x.img` | 同时支持 V1 与 V2：FIT `boot.sd` 内含 V1/V2 两个配置和各自官方 DTB（`tools/duo64-v1.dtb`、`tools/duo64-v2.dtb`） | 已对齐（FIT 已用 `dumpimage -l` 与解包内容验证） |
 | FIT 配置名 | V1：`config-cv1800b_milkv_duo_sd`；V2：`config-cv1800b_milkv_duo_musl_riscv64_sd`；V1 U-Boot `CONFIG_LZMA=y`、`# CONFIG_GZIP is not set` | 两个配置同时存在于 `zig-out/duo64/boot.sd`，`default` 为 V1 配置名；共用 **LZMA** `kernel-1`（`LZMA_Alone` 头与官方镜像一致，V1/V2 均可解压），`load/entry=0x80200000`，CRC32/SHA-256 哈希 | 已对齐（LZMA 解压与 DTB 校验通过） |
-| 启动分区/链 | SD >1 GB；p1 FAT32 128 MiB（`fip.bin` + `boot.sd`），p2 ext4 768 MiB；BootROM→FSBL→OpenSBI→U-Boot `sdboot`：`fatload mmc 0 0x81400000 boot.sd; bootm 0x81400000#config-...` | 默认发布/官方基础镜像流程仅替换 p1 `boot.sd`，保留 `fip.bin`/p2；`Image`/`boot.scr`/`kernel.elf` 作手动备用。可选 `tools/make_persistent_sd.py --base ... --out ...` 会在新镜像中把 p2 替换为 Vela 768 MiB 持久 FS（显式 opt-in，MBR/p1 不变，默认不执行） | 符合（持久化 p2 为显式可选功能，Duo 64M 已实机验证，Duo 256M 待验证） |
+| 启动分区/链 | SD >1 GB；p1 FAT32 128 MiB（`fip.bin` + `boot.sd`），p2 ext4 768 MiB；BootROM→FSBL→OpenSBI→U-Boot `sdboot`：`fatload mmc 0 0x81400000 boot.sd; bootm 0x81400000#config-...` | v1.1.0 提供：Duo 64M 持久化整卡镜像（p2 为 Vela 768 MiB 持久 FS；使用已验证 `fip.bin` + 新 `boot.sd`）、Duo 64M `-ramdisk` 与 Duo 256M 整卡镜像（保留官方 p2，仅替换 p1 `boot.sd`）；`Image`/`boot.scr`/`kernel.elf` 作手动备用。`tools/make_persistent_sd.py --base ... --out ...` 可在自定义新镜像中只替换 p2（MBR/p1 不变） | 符合（持久化 p2 为显式可选功能/镜像；Duo 64M 已实机验证，Duo 256M 待验证） |
 | 串口 | UART0 pin16 TX / pin17 RX / pin18 GND，3.3V TTL，115200 8N1；DW-APB UART（32 位、步长 4） | 与 Duo 256M 共用 `uart.zig`、`0x04140000`、poll 模式、不重写分频 | 已对齐（实机串口待验证） |
 | USB 网络 | 官方 V1.1.2+ 默认 CDC-NCM + DHCP；板端 `192.168.42.1/24`，DHCP `.2–.242`，`ssh root@192.168.42.1`（密码 `milkv`）；可选旧 RNDIS | 默认 `-Dduo-usb-net=ncm`，保留 `-Dduo-usb-net=rndis`；复用 DWC2（`0x04340000`）、USB2 PHY（`syscon+0x48`）、`clk-cv1800`/`cv18xx-reset`（清 bypass、active-low 复位）序列、NCM 通知/ZLP/D0PID、同一 DHCP 与 SSH 实现；DHCP UDP 校验和按实际目的 IP（含广播）验证 | 已对齐；CV1800B + macOS NCM/DHCP/SSH 已实机验证（RNDIS/Linux/Windows/串口待验证） |
 | 内核镜像 | U-Boot `bootm` FIT，FDT `flat_dt`，kernel `load/entry=0x80200000` | 与 Duo 256M 同格式的 64 字节头 `Image`（`jal +64` 到 `0x80200040`）；0x80200000 对齐基址（规避 Zig LLD 非对齐丢 `.rodata`） | 符合 |
@@ -52,7 +52,7 @@
 
 ## 2. 与官方镜像的已知差异（有意为之）
 
-1. **不运行 Linux / Buildroot rootfs**：本系统是独立 xv6 风格内核，不挂载官方 p2 ext4 rootfs；默认根文件系统为内嵌 4 MiB xv6 FS（掉电丢失）。官方 `fip.bin`（FSBL/OpenSBI/U-Boot）与 p2 分区在默认流程中不被修改、p2 不使用；仅当用户显式运行 `tools/make_persistent_sd.py --base ... --out ...` 生成新镜像时，p2 会被替换为 Vela 768 MiB 持久 FS（新镜像不保留 Linux rootfs；PIO SDHCI 已在 Duo 64M 实机验证，Duo 256M 待验证）。
+1. **不运行 Linux / Buildroot rootfs**：本系统是独立 xv6 风格内核，不挂载官方 p2 ext4 rootfs；默认构建/RAM 镜像/Duo 256M 镜像的根文件系统为内嵌 4 MiB xv6 FS（掉电丢失），官方 ext4 p2 不修改、不使用（校验失败时回退 RAM 盘）。v1.1.0 Duo 64M 持久化整卡镜像使用已验证可启动的 `fip.bin` 并将 p2 预置为 Vela 768 MiB 持久 FS（不保留 Linux rootfs）；也可用 `tools/make_persistent_sd.py --base ... --out ...` 显式生成自定义持久镜像（PIO SDHCI 已在 Duo 64M 实机验证，Duo 256M 待验证）。
 2. **不实现官方 `boot.sd` 的 Linux 内核**：我们替换 `boot.sd` 为可被同一 U-Boot `sdboot` 流程加载的 FIT 镜像；FIT 的配置名、架构、OS、加载/入口地址、压缩、哈希格式均满足 U-Boot `bootm`。
 3. **默认密码与主机密钥**：密码与官方一致为 `milkv`，但 SSH 主机密钥为固定演示密钥、不持久化；不是生产级安全配置。`sshd` 的加固与威胁边界见 [SECURITY.md](../SECURITY.md)。
 4. **USB 网络默认 NCM，RNDIS 可选**：官方 V1.1.2+ 默认 NCM；为兼容最初需求，仍可通过 `-Dduo-usb-net=rndis` 构建 RNDIS gadget。两种模式均使用 `192.168.42.1` + DHCP。
@@ -64,8 +64,8 @@
 ### 3.1 Duo 64M（CV1800B）
 
 1. 使用官方 V1 镜像 `milkv-duo-sd-v1.1.4.img`（推荐）或 V2 镜像 `milkv-duo-musl-riscv64-sd_v2.0.1.img` 烧录 microSD（>1 GB）。
-2. 备份卡 p1 FAT 分区原有 `fip.bin` 与 `boot.sd`；用 `zig-out/duo64/boot.sd`（LZMA FIT）覆盖 `boot.sd`（保留 `fip.bin`）；手动备用用 `fatload mmc 0:1 0x81400000 boot.sd; bootm 0x81400000#config-cv1800b_milkv_duo_sd`（V1）或 `#config-cv1800b_milkv_duo_musl_riscv64_sd`（V2）。
-3. 连接串口（pin16 TX 白线 / pin17 RX 绿线 / pin18 GND 黑线），115200 8N1；观察 U-Boot `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置、内核 `Claiming memory ... to 0x83f40000`、`13327 pages claimed`（v1.0.0 为 13495；`main` 因文件系统缓存/日志、SDHCI 与内置工具略减）、`DWC2 NCM gadget initialized`、`sshd: listening ...`；并查看 SDHCI 回退/持久化日志。
+2. 备份卡 p1 FAT 分区原有 `fip.bin` 与 `boot.sd`；用 `zig-out/duo64/boot.sd`（LZMA FIT）覆盖 `boot.sd`（保留 `fip.bin`；v1.1.0 Duo64 整卡镜像使用已验证可启动的 `fip.bin` SHA-256 `00efa063...`）；手动备用用 `fatload mmc 0:1 0x81400000 boot.sd; bootm 0x81400000#config-cv1800b_milkv_duo_sd`（V1）或 `#config-cv1800b_milkv_duo_musl_riscv64_sd`（V2）。
+3. 连接串口（pin16 TX 白线 / pin17 RX 绿线 / pin18 GND 黑线），115200 8N1；观察 U-Boot `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置、内核 `Claiming memory ... to 0x83f40000`、`13327 pages claimed`（v1.0.0 为 13495；v1.1.0 因文件系统缓存/日志、SDHCI 与内置工具略减）、`DWC2 NCM gadget initialized`、`sshd: listening ...`；并查看 SDHCI 回退/持久化日志。
 4. 通过 USB-C 接主机：已实机验证枚举为 CDC-NCM 设备（`0525:a4a1`，macOS 原生命名 `vela NCM`）；主机自动获得 `192.168.42.x`（实测 `.101`），`ssh root@192.168.42.1`（密码 `milkv`）正常。
 5. `ssh root@192.168.42.1`，密码 `milkv`；运行 `top`、`ps`、`free`、`df`、`uname -a`、`uptime`；确认 `free` 总物理页约 13,327 页（约 52.06 MiB；v1.0.0 为 13,495 页），未破坏 C906L RTOS 区；`df` 默认应为 `ramfs`（官方 ext4 p2 被安全回退），若用持久化镜像则为 `sd0`。
 6. 如需 RNDIS：`zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis`，将 `boot-rndis.sd` 重命名为 `boot.sd` 覆盖；Windows 按官方 RNDIS 文档装驱动，Linux 由 `rndis_host` 绑定。

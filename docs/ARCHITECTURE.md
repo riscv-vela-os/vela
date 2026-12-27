@@ -104,7 +104,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
   - `sdhci.zig`：Duo 64M/256M 上电后探测 microSD 的 MBR 分区 2；按平台选 CV180x/CV181x pinmux 偏移、配置 3.3V 电源开关/375 MHz PLL/vendor PHY，初始化卡到 4-bit、默认速度（约 23.4 MHz），仅用 512 字节单块 PIO（无 DMA/中断）；每次传输以自旋锁串行并带超时，失败安全回退；
   - `sdprobe.zig`：无内核依赖的 MBR/超级块/日志/位图/根 inode/根目录校验（`zig test kernel/fs/sdprobe.zig` 可在主机运行，5 组测试）：校验 `0x55AA`、p2 存在/范围、magic、size、n_log==128、inode 块数、日志/inode/位图起始块与边界、`n_blocks` 计数、`bitmap_blocks + 8 <= log_size`；日志头校验 `n <= 127`、home block 位于 `inode_start..fs_blocks-1` 且不得重复；元数据位图 0..data_start-1 必须已置位；根 inode 校验 type/major/minor/nlink/16 字节对齐大小/单文件上限/全部 14 个块指针在数据区且去重；再读根目录首块校验 `.`/`..` 与非空目录项 inode 范围、根目录块在位图中已分配；任何不匹配（含官方 ext4 p2）均返回 null 并回退；`journal.tryRecover()` 自身也再次检查日志头范围/元数据目标/重复块，`journal.write` 先吸收重复块再检查容量；
   - `ramdisk.zig`：`@embedFile("ramdisk")` 把 `fs.img` 嵌入 `.rodata`，`init()` 复制到可写 `.bss` 数组；读写块设备直接内存拷贝；重启丢失修改。`fsinfo()` 的 `flags` bit0 区分 `sd0` / `ramfs`。
-  - 持久化镜像生成/烧录与安全边界见 [PERSISTENT_SD.md](PERSISTENT_SD.md)；默认发布镜像的 p2 仍是官方 ext4，不会被修改。
+  - 持久化镜像生成/烧录与安全边界见 [PERSISTENT_SD.md](PERSISTENT_SD.md)；v1.1.0 Duo 64M 持久化整卡镜像的 p2 为 Vela 768 MiB 持久 FS，`-ramdisk` 与 Duo 256M 整卡镜像的 p2 保留官方 ext4（不会被修改，启动时自动回退 RAM 盘）。
 - 文件抽象 `fs.File` 的类型扩展为 `none|pipe|inode|device|socket|tty`；`read`/`write`/`close` 将 socket 请求转交 `net.socketRead/socketWrite/close`，PTY 请求转交 `tty.zig`。`dup`/`fork` 通过 File 引用计数共享 socket；`File.alloc()` 在复用槽位时完整重置所有字段（含 `nonblocking`），避免继承旧可读写标志或指针。
 - 管道缓冲区为单页内 **3840 字节**环（`pipe_size=3840`，编译期断言 `@sizeOf(Pipe)<=4096`；原 512 字节在 10 ms 轮询粒度下仅约 50 KiB/s）。`pipe` 支持 `FIONBIO` 非阻塞写（满时返回已写字节数/0）与 `poll(POLLOUT)`；读侧维持阻塞语义，闭合时唤醒读写双方。
 - `/dev/null` 由 `kernel/null_dev.zig` 注册为 major 2 字符设备（写丢弃、读返回 0），`user/init.c` 每次启动执行 `mkdir("dev"); mknod("dev/null", 2, 0)`，避免把 `/dev/null` 当作空指针特判。
@@ -215,7 +215,7 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
 `build.zig` 全部用一个 Zig 构建图完成：
 
 - `mkfs`：用 Zig 自带 C 编译器构建 `mkfs/mkfs.c`；`addRunArtifact` 直接运行构建产生的 `mkfs` 可执行文件（可被正确缓存/失效）。
-- 用户程序：C 程序（xv6 与新增 `scp.c`）逐个编译并链接到 `zig-out/user/_<name>`；`sshd`、`vela-top`、`vela-ed` 用 Zig `ReleaseSafe` 编译并 strip 调试符号后链接 `user/user.ld`（后两者用 `vela_soft` 软件浮点目标）。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题。
+- 用户程序：C 程序（xv6 与新增 `scp.c`）逐个编译并链接到 `zig-out/user/_<name>`；`sshd`、`vela-top`、`vela-ed`、`vela-httpd` 用 Zig `ReleaseSafe` 编译并 strip 调试符号后链接 `user/user.ld`（`vela-top`/`vela-ed`/`vela-httpd` 用 `vela_soft` 软件浮点目标）。`fs.img` 的 mkfs 参数通过 `addFileArg` 引用每个可执行文件的生成路径，避免“修改用户程序后仍复用旧 fs.img”的缓存问题；`vela-httpd` 不加入默认 RAM `fs.img`，但包含在 Duo64 v1.1.0 持久化 p2 镜像中。
 - 内核：`kernel_module` 使用动态生成的 linker script（基址/段布局/`KEEP(.*image_header)`）、按平台选择 `entry.S` / `entry_s.S` / `image_header.S`；Duo/qemu-ramdisk 时通过 `addAnonymousImport("ramdisk", ...)` 把 mkfs 的生成输出嵌入内核，构建图自动保证先生成镜像；`kernel/null_dev.zig` 与 `tty.zig` 随内核编译。
 - `duo-image` 步骤：`python3 tools/mkimage_riscv.py image kernel.elf Image` 生成平铺镜像；`fit Image boot.sd <description> --compression lzma --config <config-name> <dtb> [--config ...]` 生成官方 U-Boot `sdboot` 可直接加载的 FIT 镜像（同时安装 `boot-<ncm|rndis>.sd`；Duo 64M 带 V1/V2 两个配置，Duo 256M 单配置；LZMA 是 V1 stock U-Boot 兼容必需，因 V1 禁用 GZIP）；`bootscr tools/boot.cmd boot.scr` 生成手动 `booti` 脚本（仅支持 legacy script 的 U-Boot；Duo 64M V1 禁用 booti/legacy/source）；全部安装到 `zig-out/duo64/` 或 `zig-out/duo256/`。
 - `ssh-host-test`：原生可执行文件 + 共享 `sshlib.zig` 模块 + `tools/host_sys.c`（libc/POSIX 适配）。

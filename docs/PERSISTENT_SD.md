@@ -1,8 +1,8 @@
 # 可选持久化根文件系统（microSD p2 / SDHCI）
 
-默认情况下，Vela 把 4 MiB 的根文件系统（xv6 日志 FS）内嵌在 `Image`/`boot.sd` 中，运行时复制到 RAM，重启后修改丢失。`main` 分支新增了可选的 **SDHCI PIO 块设备驱动**与 **持久化根文件系统**：当 microSD 卡的 MBR 分区 2（p2）中存在一个格式/布局校验通过的 Vela 文件系统时，内核直接以 p2 为根盘；否则（包括官方镜像原来的 ext4 p2）**自动回退到内嵌 RAM 盘**，绝不自动格式化或改写 p2。
+默认构建下，Vela 把 4 MiB 的根文件系统（xv6 日志 FS）内嵌在 `Image`/`boot.sd` 中，运行时复制到 RAM，重启后修改丢失。自 **v1.1.0** 起提供可选的 **SDHCI PIO 块设备驱动**与 **持久化根文件系统**：当 microSD 卡的 MBR 分区 2（p2）中存在一个格式/布局校验通过的 Vela 文件系统时，内核直接以 p2 为根盘；否则（包括官方镜像原来的 ext4 p2）**自动回退到内嵌 RAM 盘**，绝不自动格式化或改写 p2。
 
-> **状态**：该功能与相关内核改动在 `main` 上，**尚未包含在 v1.0.0 Release 资产中**。内核代码、主机侧镜像生成与校验、SD 探测单元测试、QEMU 文件系统/持久化/日志回放/大文件回收回归均已通过；**SDHCI 持久化 p2 根盘已在 Milk-V Duo 64M（CV1800B）实机验证读写、断电持久化与 600 块双级间接文件回收**（见第 8 节），Duo 256M 仍待实机验证。首次尝试请使用备用 SD 卡并保留原镜像。
+> **状态**：自 **v1.1.0** 起包含在 Release 资产中：Duo 64M 默认整卡镜像 `vela-duo64-v1.1.0.img.zip` 预置持久化 p2（另有保留官方 ext4 p2 的 `vela-duo64-v1.1.0-ramdisk.img.zip`）；`v1.0.0` Release 资产保持不变。内核代码、主机侧镜像生成与校验、SD 探测单元测试、QEMU 文件系统/持久化/日志回放/大文件回收回归均已通过；**SDHCI 持久化 p2 根盘已在 Milk-V Duo 64M（CV1800B）实机验证读写、断电持久化与 600 块双级间接文件回收**（见第 8 节），Duo 256M 仍待实机验证。首次尝试自定义镜像请使用备用 SD 卡并保留原镜像。
 
 ## 1. 设计概览
 
@@ -20,7 +20,7 @@
   9. 全部通过才返回根盘；任何失败（无卡、无 p2、ext4、旧格式、损坏）都回退到内嵌 RAM 盘，不中断启动。
 - 写入边界：`disk.zig` 对块号做 `blockno < fs_blocks` 检查，并保证所有扇区运算在 u32 LBA 与 p2 范围内；p2 之外（MBR、p1 的 `fip.bin`/`boot.sd`、分区表）不写入。
 - 日志回放：`journal.tryRecover()` 在挂载时再次校验日志头（块号范围、不得指向元数据、不得重复），只回放合法的 home block，随后清零日志头。损坏镜像在探测阶段就会回退 RAM 盘。
-- 默认镜像：官方 p2 是 ext4，magic 不匹配，所以用默认整卡镜像启动时行为仍是 RAM 根文件系统（掉电丢失）。
+- 默认/回退行为：官方 ext4 p2（以及 Duo 64M `-ramdisk` 整卡镜像、Duo 256M 整卡镜像）magic 不匹配，启动时自动回退内嵌 4 MiB RAM 根文件系统（掉电丢失）；Duo 64M v1.1.0 持久化整卡镜像则预置 Vela p2，启动后 `df` 显示 `sd0`。
 
 ## 2. 文件系统布局、容量与首次启动
 
@@ -111,7 +111,7 @@ Inodes:               4096      39      4057   (total/used/free)
 
 ## 5. 更新持久化卡上的用户程序
 
-持久化根文件系统里保存的是生成镜像时打包的用户程序（`init`、`sh`、`sshd`、`scp`、`top`、`vela-top`、`vela-ed`、`vela-httpd` 等）及预建的 `/console`、`/dev`、`/dev/null`。只替换 p1 的 `boot.sd` **不会**更新 p2 里的这些程序；需要重新运行 `tools/make_persistent_sd.py` 生成新 p2 并重新烧录（或把新 FS 写入 p2），这会清除 p2 中已有的用户文件。若想保留数据，请先在旧系统里把文件传输到主机（`main` 开发分支已内置 legacy `/scp` 与 SFTP，可在 QEMU/可信直连环境用 `scp`/`sftp`，但新功能尚未实机验证）。
+持久化根文件系统里保存的是生成镜像时打包的用户程序（`init`、`sh`、`sshd`、`scp`、`top`、`vela-top`、`vela-ed`、`vela-httpd` 等）及预建的 `/console`、`/dev`、`/dev/null`。只替换 p1 的 `boot.sd` **不会**更新 p2 里的这些程序；需要重新运行 `tools/make_persistent_sd.py` 生成新 p2 并重新烧录（或把新 FS 写入 p2），这会清除 p2 中已有的用户文件。若想保留数据，请先在旧系统里把文件传输到主机（v1.1.0 已内置 legacy `/scp` 与 SFTP，可在 QEMU/可信直连环境用 `scp`/`sftp`；rekey/SFTP/SCP 等扩展主要在 QEMU/主机回归验证）。
 
 ## 6. 限制与安全边界
 
@@ -126,12 +126,12 @@ Inodes:               4096      39      4057   (total/used/free)
 ## 7. 与官方分区/引导的关系
 
 - p1 FAT 与 `fip.bin` 完全保留；`boot.sd` 仍是 FIT 内核，U-Boot 流程不变。
-- 只有 p2 内容被替换为 Vela FS（且仅在用户主动使用 `tools/make_persistent_sd.py --base ... --out ...` 生成的镜像中）；内核默认不会修改官方 ext4 p2。
-- 如果使用 v1.0.0 发布镜像，其 p2 仍是官方 ext4，SDHCI 探测会按预期回退 RAM 盘。
+- 只有 p2 内容被替换为 Vela FS：包括 v1.1.0 Duo 64M 持久化整卡镜像（`vela-duo64-v1.1.0.img.zip`）以及用户主动用 `tools/make_persistent_sd.py --base ... --out ...` 生成的镜像；`-ramdisk` 与 Duo 256M 镜像保留官方 ext4 p2，内核默认不会修改官方 ext4 p2。
+- v1.0.0 发布镜像的 p2 仍是官方 ext4，SDHCI 探测会按预期回退 RAM 盘；v1.1.0 Duo 64M 持久化整卡镜像的 p2 是 Vela FS；v1.1.0 `-ramdisk` 与 Duo 256M 镜像的 p2 仍是官方 ext4。
 
 ## 8. 实机验证清单与状态
 
-1. 备份原卡/原镜像，使用备用 microSD 卡；先烧录默认发布整卡镜像确认板子与 USB 网络/SSH 正常。
+1. 备份原卡/原镜像，使用备用 microSD 卡；先烧录 v1.1.0 Duo 64M 持久化整卡镜像（`vela-duo64-v1.1.0.img.zip`）确认板子、USB 网络/SSH 与 `df` 的 `sd0` 正常。
 2. 重新烧录持久化整卡镜像（`--base` 指向同型号官方镜像/含正确 `fip.bin` 的基础镜像，`--out` 为新文件），保持 `boot.sd` 与 `fip.bin` 正常（Duo 64M 使用已验证的 `working_fip.bin`，hash `00efa0634cf887aa77fc1e35be8b732902f4778c57ac3e5b9cc92dc798469680`）。
 3. 上电观察蓝灯/网络；若能接串口，记录完整启动日志，重点查找 `[sdhci]` 行：
    - 出现 `SDHCI: persistent Vela root on p2 ...`：继续 `ssh root@192.168.42.1`（密码 `milkv`）执行 `df`，应看到 `sd0`；执行 `echo vela-persist-test > persist.txt`，断电重启后 `cat persist.txt` 应仍存在。
@@ -159,4 +159,5 @@ Inodes:               4096      39      4057   (total/used/free)
   - QEMU 768 MiB 文件系统：首次只读启动后镜像 SHA-256 不变；写入 `/persist.txt` 后 SIGKILL 断电并重启仍可读，删除后空间回收；手工构造已提交日志事务验证 `journal.tryRecover()` 回放并清零日志头；`usertests bigdisk` 在 768 MiB 镜像上分配/校验/删除 9000 块文件并确认 `free_blocks`/`free_inodes` 无泄漏（4 MiB ramfs 自动跳过）；
   - 回归：`tools/test-qemu.sh`（`qemu`/`qemu-sbi`/`qemu-ramdisk` 的 Debug 与 ReleaseSafe）、`usertests -q`（Debug/ReleaseSafe，qemu 与 qemu-ramdisk）均通过；`vela-top`/`vela-ed`/`vela-httpd` 默认构建并打包进持久化 p2。
 - 实机验证（Duo 64M）：控制器初始化、卡初始化（OCR `0xc0ff8000` SDHC、4-bit、25 MHz 默认速度）、单块 PIO 读写、首次只读启动、文件/目录写删、断电重启持久化及 `usertests writebig` 600 块双级间接回收均通过。实机调试发现的超级块解析 bug 已修复：原 `probePartition2` 把 32 字节超级块错误地拆成 `p2+2` 的前 16 字节与 `p2+3` 的前 16 字节；实际超级块完整位于 `p2+2` 扇区开头（字节 1024..1055），现改为单扇区读取并更新了 `sdprobe` 回归测试。
+- v1.1.0 Release 资产：Duo 64M 持久化整卡 `vela-duo64-v1.1.0.img.zip`（p2 预置 Vela FS，已实机验证）、Duo 64M `vela-duo64-v1.1.0-ramdisk.img.zip`（保留官方 p2，回退 RAM）、Duo 256M `vela-duo256m-v1.1.0.img.zip`（保留官方 p2，尚未实机验证）、对应 `boot.sd` 与 `SHA256SUMS`。首次实机结果见第 8 节。
 - 待实机验证：Duo 256M（SG2002）上的同一路径（CV181x pinmux/PHY 配置）、真实串口启动日志；主机/QEMU 已覆盖日志回放、768 MiB 只读首启/断电持久化/`bigdisk` 9000 块多图回收。

@@ -2,12 +2,13 @@
 
 本文记录 `-Dplatform=duo64` 的硬件依据、与 Duo 256M（SG2002）的差异、官方启动/USB 网络/串口标准、内存边界，以及**在真实板卡上首次启动时**建议检查的项目。与 Duo 256M 共用的大部分实现见 [ARCHITECTURE.md](ARCHITECTURE.md)、[DUO256.md](DUO256.md)，官方文档逐项对照见 [OFFICIAL_COMPLIANCE.md](OFFICIAL_COMPLIANCE.md)。
 
-> **实机验证状态（2026-12-26）**：Milk-V Duo 64M（CV1800B）已实机验证以下路径：
+> **实机验证状态（2026-12-26/27）**：Milk-V Duo 64M（CV1800B）已实机验证以下路径：
 > - 官方基础镜像卡替换 `boot.sd` 后，由 stock U-Boot 以 FIT `bootm` 启动内核（实测为 V1 配置路径；V2 双配置 FIT 结构通过 `dumpimage`/LZMA/DTB 校验，未单独实机测试）；
 > - 内核/用户态运行、蓝色 LED 约 1 Hz 心跳、DWC2 USB 480 Mbps 枚举（`0525:a4a1`，`vela NCM`）、macOS 原生 NCM 驱动绑定、数据接口 `SET_INTERFACE` alt 1、EP1 链路通知、DHCP 自动获取地址（macOS 获得 `192.168.42.101`）、SSH `root@192.168.42.1` 登录与命令执行；
-> - 实机过程中定位并修复了 T-Head 叶子 PTE 属性位未屏蔽导致的首次 `exec` 崩溃、`SET_INTERFACE` 标准请求号错误（应为 `0x0B`）导致 macOS 永不切换 alt 1、`iMACAddress` 与板端 MAC 相同、NCM 通知时序以及 pty 输出缺少 `\r` 导致的换行错位。
+> - 实机过程中定位并修复了 T-Head 叶子 PTE 属性位未屏蔽导致的首次 `exec` 崩溃、`SET_INTERFACE` 标准请求号错误（应为 `0x0B`）导致 macOS 永不切换 alt 1、`iMACAddress` 与板端 MAC 相同、NCM 通知时序以及 pty 输出缺少 `\r` 导致的换行错位；
+> - **v1.1.0 持久化整卡镜像**（`vela-duo64-v1.1.0.img.zip`）：实机验证 SDHCI 持久根盘挂载为 `sd0`（786432 块/4096 inode）、首启只读不写卡、写文件后断电重启持久化、删除空间回收、`usertests writebig` 600 块双级间接无泄漏，以及 `vela-httpd` `/health`、`/api/status`（`kind: sd0`）。
 >
-> **尚未实机覆盖**：串口控制台、RNDIS 模式、Linux/Windows 主机、V2 官方基础卡；**Duo 256M 尚未实机验证**。烧录和首次连接步骤见 [FLASHING.md](FLASHING.md)。
+> **尚未在实机逐项覆盖**：串口控制台、RNDIS 模式、Linux/Windows 主机、V2 官方基础卡、PTY 行编辑/rekey/SFTP/legacy SCP/端口转发、`vela-top`/`vela-ed` 交互；**Duo 256M 尚未实机验证**。烧录和首次连接步骤见 [FLASHING.md](FLASHING.md)。
 
 ## 1. 硬件概况与平台差异
 
@@ -61,7 +62,7 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 
 ### 2.2 构建产物（`zig build duo-image -Dplatform=duo64 -Doptimize=ReleaseSafe`）
 
-- **`zig-out/duo64/boot.sd`（官方启动流程使用，约 357 KiB）**：FIT 镜像，包含：
+- **`zig-out/duo64/boot.sd`（官方启动流程使用，368,416 字节，约 360 KiB）**：FIT 镜像，包含：
   - `kernel-1`：**LZMA** 压缩的 `Image`（type `kernel`、arch `riscv`、os `linux`、load/entry `0x80200000`、crc32 哈希）；官方 V1.1.4 U-Boot defconfig 为 `CONFIG_LZMA=y` 且 `# CONFIG_GZIP is not set`，V2 也有 LZMA，因此必须用 LZMA（与官方 `boot.sd` 的 `LZMA_Alone` 头 `5d 00 00 00 04 ff..` 一致，不能改成 gzip）；
   - `fdt-1`：`tools/duo64-v1.dtb`（flat_dt、sha256）；
   - `fdt-2`：`tools/duo64-v2.dtb`（flat_dt、sha256）；
@@ -75,7 +76,7 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 
 ### 2.3 官方流程烧录/启动步骤
 
-1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。发布版可直接使用 GitHub Release 提供的整卡镜像 `vela-duo64-v1.0.0.img.zip`，或下载 `vela-duo64-v1.0.0-boot.sd` 替换卡上 p1 的 `boot.sd`；步骤和校验见 [FLASHING.md](FLASHING.md)。
+1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。v1.1.0 Release 可直接使用整卡镜像 `vela-duo64-v1.1.0.img.zip`（持久化 p2，推荐）或 `vela-duo64-v1.1.0-ramdisk.img.zip`（保留官方 ext4 p2，回退 RAM），或下载 `vela-duo64-v1.1.0-boot.sd` 替换卡上 p1 的 `boot.sd`；步骤和校验见 [FLASHING.md](FLASHING.md)。整卡镜像使用已验证可启动的 `fip.bin`（SHA-256 `00efa063...`），与官方 V1.1.4 原版 `fip.bin` 不同。
 2. 挂载 SD 卡 p1 FAT 分区，备份原有 `fip.bin` 与 `boot.sd`。
 3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 上的 `boot.sd`（**保留 `fip.bin` 与 p2 rootfs 不变**）。若使用 RNDIS 构建，将 `boot-rndis.sd` 重命名为 `boot.sd` 覆盖。
 4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。官方 ext4 p2 不会被挂载：SDHCI 探测记录 `using RAM disk`（或启动日志里出现 `no compatible Vela filesystem`）；若事先写入合法持久 Vela FS 则会看到 `SDHCI: persistent Vela root on p2` 且 `df` 显示 `sd0`（当前测试卡已实机验证为此状态）。
@@ -159,7 +160,7 @@ ssh root@192.168.42.1      # root / milkv
 2. **UART0 控制台**：pin16/17/18 115200 8N1；本次未接串口验证。
 3. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建产物已编译和单测，未做主机实机枚举与数据链路测试。
 4. **Linux/Windows 主机**：本次只验证 macOS 原生 NCM；Linux `cdc_ncm`/Windows 10+ 内置 NCM 未在本次实机覆盖。
-5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志、SDHCI 与预置设备节点略增，实机 `free` 显示总页数 `13327`（约 52.06 MiB）。
+5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。v1.1.0 构建因文件系统缓存/日志、SDHCI 与预置设备节点略增，实机 `free` 显示总页数 `13327`（约 52.06 MiB）。
 6. **USB 热插拔/重枚举**：插入后枚举正常；反复拔插下的 `USBRST` 状态复位仍需更多回归。
 7. **RNDIS/其他接口**：若发现异常，按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志，并在 Issue 中附主机系统、USB 描述符与抓包信息。
 8. **SDHCI 持久化 p2（已实机验证，2026-12-27）**：在 Duo 64M + 31.3 GB SD 卡上验证 `SDHCI: persistent Vela root on p2`、`df` 显示 `sd0`（786432 块/4096 inode）、首次只读启动不写卡、写入 `/persist*.txt` 后拔插电源仍存在、删除后空间回收，以及 `usertests writebig` 600 块双级间接文件读写/删除无块泄漏。实机调试中发现并修复了 `probePartition2` 误将 32 字节超级块跨两个扇区拼接的 bug（正确位置为 `p2+2` 扇区开头）。Duo 256M 与真实串口日志仍待验证。
@@ -178,7 +179,7 @@ ssh root@192.168.42.1      # root / milkv
 
 ## 8. 已知限制
 
-- 默认根文件系统在 RAM 中，重启丢失；可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像，已在 Duo 64M 实机验证（Duo 256M 待验证）；无加密/权限隔离/fsck，挂载期间拔卡/介质错误会 panic；官方 ext4 p2 默认不挂载、不改写。
+- 默认构建与 `-ramdisk` 镜像的根文件系统在 RAM 中，重启丢失；v1.1.0 Duo 64M 持久化整卡镜像预置 768 MiB SDHCI p2 根盘（4096 inode、单文件上限约 64 MiB，已在 Duo 64M 实机验证；Duo 256M 待验证）；持久化 p2 无加密/权限隔离/fsck，挂载期间拔卡/介质错误会 panic；官方 ext4 p2 在 `-ramdisk` 与 Duo 256M 镜像中保留但不挂载、不改写。
 - 仅使用主 C906 核与 UART0/DWC2/SDHCI；不管理/不启动第二颗 C906L、8051、TPU、摄像头、网口 PHY 等外设。第二颗 C906L 只保留而不占用。
 - 64M 机型内存较小：内嵌 4 MiB ramfs（.bss 可写副本）+ 内核约 9.2 MiB 镜像，页分配器初始约 52.06 MiB；不适合运行大量进程/大文件缓存。SDHCI 持久化时数据在卡上，但文件系统缓存仍占少量 RAM（160 个 1 KiB 缓冲）。
 - 已实机验证启动、LED 心跳、DWC2 CDC-NCM 枚举、NCM 控制/通知、DHCP、SSH 登录（macOS 主机）及 SDHCI p2 持久根盘（首启只读、写删、断电持久化、`usertests writebig` 回收）；串口 UART0、RNDIS、Linux/Windows 主机、V2 官方基础卡与 Duo 256M 尚未实机验证，首次使用请按第 6 节检查。
