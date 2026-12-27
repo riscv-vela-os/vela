@@ -694,8 +694,9 @@ pub fn probeRoot() ?RootDisk {
         return null;
     }
 
-    // Partition 2 begins at its MBR start LBA; the Vela superblock is FS block
-    // 1 = bytes 1024..2047 of the partition = sectors p2_start+2 and +3.
+    // Partition 2 begins at its MBR start LBA.  FS block 1 starts at sector
+    // p2_start+2; the 32-byte Vela superblock is at the start of that sector
+    // (the rest of the 1 KiB block is padding).
     const parts = sdprobe.parseMbr(&mbr) catch |err| {
         log.info("SD card has no valid MBR ({s}); using RAM disk", .{@errorName(err)});
         return null;
@@ -712,19 +713,15 @@ pub fn probeRoot() ?RootDisk {
         return null;
     }
 
-    var sb_low: [512]u8 = undefined;
-    var sb_high: [512]u8 = undefined;
-    if (!readSector(p2.start_lba + 2, &sb_low) or
-        !readSector(p2.start_lba + 3, &sb_high))
-    {
+    var sb_sector: [512]u8 = undefined;
+    if (!readSector(p2.start_lba + 2, &sb_sector)) {
         log.warn("SD card superblock read failed; using RAM disk", .{});
         return null;
     }
 
     const info = sdprobe.probePartition2(
         &mbr,
-        &sb_low,
-        &sb_high,
+        &sb_sector,
         param.log_size,
         layout.inodes_per_block,
     ) catch |err| {

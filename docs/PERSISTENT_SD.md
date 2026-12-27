@@ -2,7 +2,7 @@
 
 默认情况下，Vela 把 4 MiB 的根文件系统（xv6 日志 FS）内嵌在 `Image`/`boot.sd` 中，运行时复制到 RAM，重启后修改丢失。`main` 分支新增了可选的 **SDHCI PIO 块设备驱动**与 **持久化根文件系统**：当 microSD 卡的 MBR 分区 2（p2）中存在一个格式/布局校验通过的 Vela 文件系统时，内核直接以 p2 为根盘；否则（包括官方镜像原来的 ext4 p2）**自动回退到内嵌 RAM 盘**，绝不自动格式化或改写 p2。
 
-> **状态**：该功能与相关内核改动在 `main` 上，**尚未包含在 v1.0.0 Release 资产中**。内核代码、主机侧镜像生成与校验、SD 探测单元测试、QEMU 文件系统/持久化/日志回放/大文件回收回归均已通过；**SDHCI 在真实 Duo 64M / Duo 256M 上的读/写路径验证状态见第 8 节**。首次尝试请使用备用 SD 卡并保留原镜像。
+> **状态**：该功能与相关内核改动在 `main` 上，**尚未包含在 v1.0.0 Release 资产中**。内核代码、主机侧镜像生成与校验、SD 探测单元测试、QEMU 文件系统/持久化/日志回放/大文件回收回归均已通过；**SDHCI 持久化 p2 根盘已在 Milk-V Duo 64M（CV1800B）实机验证读写、断电持久化与 600 块双级间接文件回收**（见第 8 节），Duo 256M 仍待实机验证。首次尝试请使用备用 SD 卡并保留原镜像。
 
 ## 1. 设计概览
 
@@ -11,7 +11,7 @@
 - 根盘探测（`kernel/driver/sdhci.zig` + `kernel/fs/sdprobe.zig`）：
   1. 初始化控制器/卡并读取 MBR 扇区 0，要求 `0x55AA` 签名；
   2. 只检查 **分区 2**（官方 Linux rootfs 槽位），LBA 范围与文件系统区段不得越过 p2 或 32 位 LBA；
-  3. 读取 p2 起始扇区后偏移 1024..2047 字节（即 Vela FS 的 block 1 超级块）；
+  3. 读取 p2 起始扇区后偏移 1024 字节（sector p2+2；Vela FS block 1 开头的 32 字节超级块）；
   4. 校验 magic `0x10203040`、总块数（`>=64`）、日志块数（必须等于内核 `param.log_size=128`）、inode 块数（必须匹配 68 字节 `dinode` / 15 inodes/block）、日志/位图/inode 起始块、`n_blocks` 计数、`bitmap_blocks + 8 <= log_size` 的大文件释放日志安全约束，以及所有元数据区域边界（不得越出 `size`）；
   5. 读取日志头扇区（FS block 2 的首 512 字节）并校验 `n <= 127`，每个被记录的日志 home block 必须位于 `inode_start..fs_blocks-1`（不能是 boot/superblock/journal 区，否则回放可能覆盖元数据或造成缓冲区别名死锁），且同一事务内不得有重复 block 号；
   6. 读取第一个位图块并校验元数据块 `0..data_start-1` 全部标记为已分配，防止损坏的位图让分配器覆盖超级块/日志/inode/位图；
@@ -139,7 +139,13 @@ Inodes:               4096      39      4057   (total/used/free)
 4. 测试边界（在备份好数据的前提下）：创建 >8 MiB 文件（跨多个位图块，如 `usertests bigdisk` 或复制多个文件合并），`ls`/`cat`/`rm` 验证，`df` 检查可用块回收；重启验证持久化。
 5. 若失败，重新烧录原始镜像/官方基础镜像恢复；保留串口日志（如有）用于定位 SDHCI 寄存器时序、卡兼容性或 pinmux 差异（Duo 64M 用 CV180x pad 偏移，Duo 256M 用 CV181x pad 偏移）。
 
-**当前状态**：待实机插入 SD 卡并执行上述验证（主机/QEMU 验证见第 9 节）。
+**当前实机结果（2026-12-27，Duo 64M / CV1800B + 31.3 GB microSD）**：通过。
+
+- 使用官方 1 GiB 基础布局（p1 FAT16 128 MiB + p2 ext4 768 MiB，p1 保留已验证的 `working_fip.bin` / `fip.bin` hash `00efa063...`）并在 p2 写入 Vela FS、p1 更新为最新 ReleaseSafe `boot.sd` 后启动；串口未连接，通过临时构建的内核日志读取程序确认探测日志并定位/修复了超级块扇区解析 bug（32 字节超级块完整位于 p2+2 扇区开头，旧代码错误地把后 16 字节从下一扇区拼接，见第 9 节）。
+- 修复后实机启动：`SDHCI: persistent Vela root on p2 ...`，`df` 显示 `sd0  786432  1474  784958 1%`、`Inodes: 4096 39 4057`，`free` 显示 13,327 页（约 52.06 MiB）；首次只读启动前后 p2 用量保持 1474 块/39 inode（`/console`、`/dev`、`/dev/null` 为镜像预建，未触发起始写事务）。
+- 写入 `/persist.txt`、`/persist2.txt` 后拔插 USB-C 断电重启（`uptime` 归零），两文件内容仍在；`rm` 后 `df` 回到 1474 块/39 inode，空间正确回收。
+- 实机执行 `usertests writebig`：600 块文件（跨直接/单级间接/双级间接两个叶块）写入、读回校验、删除并检查 `fsinfo` 无块泄漏，全部通过。
+- Duo 256M（SG2002）与真实串口日志输出尚未在实机覆盖（共享代码路径已在 QEMU 回归）。
 
 ## 9. 实现依据与单元/主机/QEMU 验证
 
@@ -152,4 +158,5 @@ Inodes:               4096      39      4057   (total/used/free)
   - `tools/make_persistent_sd.py --fs-out` 生成真实 768 MiB 镜像（786432 块、4096 inode、128 日志块、97 位图块、34 个文件 + 3 个预建设备节点），并镜像内核规则复核超级块/日志头/位图/根 inode/根目录；`--base/--out` 验证 MBR 与 p1 不变、p2 为新 FS；
   - QEMU 768 MiB 文件系统：首次只读启动后镜像 SHA-256 不变；写入 `/persist.txt` 后 SIGKILL 断电并重启仍可读，删除后空间回收；手工构造已提交日志事务验证 `journal.tryRecover()` 回放并清零日志头；`usertests bigdisk` 在 768 MiB 镜像上分配/校验/删除 9000 块文件并确认 `free_blocks`/`free_inodes` 无泄漏（4 MiB ramfs 自动跳过）；
   - 回归：`tools/test-qemu.sh`（`qemu`/`qemu-sbi`/`qemu-ramdisk` 的 Debug 与 ReleaseSafe）、`usertests -q`（Debug/ReleaseSafe，qemu 与 qemu-ramdisk）均通过；`vela-top`/`vela-ed`/`vela-httpd` 默认构建并打包进持久化 p2。
-- 待实机验证：SDHCI 控制器初始化/卡初始化/4-bit 切换/PIO 读写、日志回放与首次写事务在真实 Duo 64M 与 Duo 256M 上的表现（见第 8 节）。
+- 实机验证（Duo 64M）：控制器初始化、卡初始化（OCR `0xc0ff8000` SDHC、4-bit、25 MHz 默认速度）、单块 PIO 读写、首次只读启动、文件/目录写删、断电重启持久化及 `usertests writebig` 600 块双级间接回收均通过。实机调试发现的超级块解析 bug 已修复：原 `probePartition2` 把 32 字节超级块错误地拆成 `p2+2` 的前 16 字节与 `p2+3` 的前 16 字节；实际超级块完整位于 `p2+2` 扇区开头（字节 1024..1055），现改为单扇区读取并更新了 `sdprobe` 回归测试。
+- 待实机验证：Duo 256M（SG2002）上的同一路径（CV181x pinmux/PHY 配置）、真实串口启动日志；主机/QEMU 已覆盖日志回放、768 MiB 只读首启/断电持久化/`bigdisk` 9000 块多图回收。

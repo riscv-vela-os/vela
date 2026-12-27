@@ -25,7 +25,7 @@
 | DWC2 USB OTG | `0x04340000`，IRQ 30，DWC_otg 4.20a 设备模式 | 同左 |
 | USB2 PHY / 时钟 / 复位 | top syscon `0x03000000+0x48`；`CLK_EN_1` bit28–31、`CLK_EN_2` bit0、`CLK_BYP_0` bit17/18 **清 0**（FPLL 1500MHz/12=125MHz、/125=12MHz；置 1 为 25MHz 旁路）；`RST_USB=11`、`RST_COMBO_PHY0=58` 为 active-low（写 0 断言、写 1 释放） | 同左（CV1800B 与 SG2002 共用 `cv180x.dtsi` / `phy-cv1800-usb2.c` / `clk-cv1800.c` / `reset-simple.c`） |
 | 启动切换 | 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 切换；始终由 RISC-V C906 启动 | pin 35 Boot-Switch 短接 GND 可切到 Cortex-A53 |
-| 根文件系统 | 默认内嵌 `fs.img`（4 MiB RAM 盘，掉电丢失）；可选 SDHCI PIO 探测 p2 上的 768 MiB Vela 持久 FS（需显式生成镜像，失败/官方 ext4 回退 RAM 盘，实机待验证） | 同左；Duo 256M 的 SDHCI pinmux 使用 CV181x 偏移 |
+| 根文件系统 | 默认内嵌 `fs.img`（4 MiB RAM 盘，掉电丢失）；可选 SDHCI PIO 探测 p2 上的 768 MiB Vela 持久 FS（需显式生成镜像，失败/官方 ext4 回退 RAM 盘，**Duo 64M 实机已验证**） | 同左；Duo 256M 的 SDHCI pinmux 使用 CV181x 偏移 |
 
 引脚/串口：pin 16 = UART0 TX（接 USB-TTL 白线/RX）、pin 17 = UART0 RX（绿线/TX）、pin 18 = GND（黑线），3.3V TTL，115200 8N1，无流控；USB-C 不提供串口。CV1800B 与 SG2002 的 UART 都是 32 位步长 4 的 DW-APB UART；本内核在 Duo 上**不重写波特率分频**（FSBL/U-Boot 已配置 115200，错误的输入时钟假设会导致控制台失联）。
 
@@ -37,7 +37,7 @@
 
 - microSD 卡容量 **> 1 GB**；
 - p1：FAT32 启动分区 128 MiB（bootable），含 `fip.bin`（FSBL + OpenSBI + U-Boot）与 `boot.sd`（FIT：内核 + DTB）；
-- p2：官方 ext4 rootfs（768 MiB，本系统默认不使用且不改写）。若用 `tools/make_persistent_sd.py --base <官方镜像> --out <新镜像>` 主动把 p2 替换为合法 Vela FS，内核会通过 SDHCI 将其作为持久根盘；官方 ext4/损坏/旧布局会校验失败并回退 RAM 盘。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
+- p2：官方 ext4 rootfs（768 MiB，本系统默认不使用且不改写）。若用 `tools/make_persistent_sd.py --base <官方镜像> --out <新镜像>` 主动把 p2 替换为合法 Vela FS，内核会通过 SDHCI 将其作为持久根盘；该路径已在 Duo 64M 实机验证（首启只读、写删与断电重启持久化、`usertests writebig` 回收）；官方 ext4/损坏/旧布局会校验失败并回退 RAM 盘。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
 
 启动链：BootROM → `fip.bin` 中 FSBL → OpenSBI（位于 `0x80000000`，保留低 512 KiB）→ U-Boot → 从 p1 FAT 加载 `boot.sd` → `bootm` 解析 FIT，把内核加载到 `0x80200000`（V1/V2 stock U-Boot 的启动脚本命令名以固件为准）。
 
@@ -78,7 +78,7 @@ BootROM -> FSBL -> OpenSBI (0x80000000, 512 KiB) -> U-Boot (reloc near top below
 1. 用官方 **Duo 64M RISC-V 镜像**（推荐 `milkv-duo-sd-v1.1.4.img`，或 V2 `milkv-duo-musl-riscv64-sd_v2.0.1.img`）烧录 microSD（> 1 GB）。CV1800B 无 ARM 核，不涉及 pin 35 的 RISC-V/ARM 启动切换。发布版可直接使用 GitHub Release 提供的整卡镜像 `vela-duo64-v1.0.0.img.zip`，或下载 `vela-duo64-v1.0.0-boot.sd` 替换卡上 p1 的 `boot.sd`；步骤和校验见 [FLASHING.md](FLASHING.md)。
 2. 挂载 SD 卡 p1 FAT 分区，备份原有 `fip.bin` 与 `boot.sd`。
 3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 上的 `boot.sd`（**保留 `fip.bin` 与 p2 rootfs 不变**）。若使用 RNDIS 构建，将 `boot-rndis.sd` 重命名为 `boot.sd` 覆盖。
-4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。官方 ext4 p2 不会被挂载：SDHCI 探测记录 `using RAM disk`（或启动日志里出现 `no compatible Vela filesystem`）；若事先写入合法持久 Vela FS 则会看到 `SDHCI: persistent Vela root on p2` 且 `df` 显示 `sd0`。
+4. 插卡上电（USB-C 供电/数据；可选串口按上文接线）。stock U-Boot 应输出 `Using 'config-cv1800b_milkv_duo_sd'`（V1）或 V2 配置，并出现内核日志 `DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)`、`init: starting sh`。官方 ext4 p2 不会被挂载：SDHCI 探测记录 `using RAM disk`（或启动日志里出现 `no compatible Vela filesystem`）；若事先写入合法持久 Vela FS 则会看到 `SDHCI: persistent Vela root on p2` 且 `df` 显示 `sd0`（当前测试卡已实机验证为此状态）。
 5. 主机连接 USB-C 后按第 4 节获取 `192.168.42.x` 地址并 `ssh root@192.168.42.1`（密码 `milkv`）。
 
 若自动启动异常，可在 U-Boot 串口命令行手动加载同一 FIT（`uImage_addr = 0x81400000` 来自官方 `cvi_board_memmap.h`；不要加载到内核目标地址 `0x80200000`）：
@@ -159,11 +159,11 @@ ssh root@192.168.42.1      # root / milkv
 2. **UART0 控制台**：pin16/17/18 115200 8N1；本次未接串口验证。
 3. **RNDIS（可选）**：`-Dduo-usb-net=rndis` 构建产物已编译和单测，未做主机实机枚举与数据链路测试。
 4. **Linux/Windows 主机**：本次只验证 macOS 原生 NCM；Linux `cdc_ncm`/Windows 10+ 内置 NCM 未在本次实机覆盖。
-5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志与 SDHCI 代码略增，初始为 `13327 pages claimed`（约 52.06 MiB），尚未实机复测。
+5. **内存边界观测**：v1.0.0 实机 `kmem` 日志显示 `to 0x83f40000`、默认 NCM 为 `13495 pages claimed`（RNDIS 为 `13494`）；上电运行正常，但未接串口读取日志/未单独验证对 C906L RTOS 的影响。`main` 新构建因文件系统缓存/日志、SDHCI 与预置设备节点略增，实机 `free` 显示总页数 `13327`（约 52.06 MiB）。
 6. **USB 热插拔/重枚举**：插入后枚举正常；反复拔插下的 `USBRST` 状态复位仍需更多回归。
 7. **RNDIS/其他接口**：若发现异常，按 [DUO256.md](DUO256.md) 第 6 节用 `-Dlog-level=debug` 增加日志，并在 Issue 中附主机系统、USB 描述符与抓包信息。
-8. **SDHCI 持久化 p2（`main` 新增，未实机验证）**：先用官方 ext4 p2 卡确认能安全回退 RAM 盘（串口 `SD partition 2 has no compatible Vela filesystem ...; using RAM disk`）；再用 [PERSISTENT_SD.md](PERSISTENT_SD.md) 生成持久整卡镜像，验证 `SDHCI: persistent Vela root on p2`、`df` 显示 `sd0`、写文件断电重启后仍在、删除大文件后块回收。注意 CV1800B 与 Duo 256M 的 pinmux 偏移不同（`pad_func` 按平台选择）。
-9. **文件系统 v2**：QEMU 已覆盖 68B `dinode`/15 IPB、双级间接、128 块日志、事务串行化与 768 MiB 镜像生成；实机 SD 卡上的首个写事务（挂载时日志头清零/后续文件写）仍需随 SDHCI 一起验证。
+8. **SDHCI 持久化 p2（已实机验证，2026-12-27）**：在 Duo 64M + 31.3 GB SD 卡上验证 `SDHCI: persistent Vela root on p2`、`df` 显示 `sd0`（786432 块/4096 inode）、首次只读启动不写卡、写入 `/persist*.txt` 后拔插电源仍存在、删除后空间回收，以及 `usertests writebig` 600 块双级间接文件读写/删除无块泄漏。实机调试中发现并修复了 `probePartition2` 误将 32 字节超级块跨两个扇区拼接的 bug（正确位置为 `p2+2` 扇区开头）。Duo 256M 与真实串口日志仍待验证。
+9. **文件系统 v2**：QEMU 已覆盖 68B `dinode`/15 IPB、双级间接、128 块日志、事务串行化与 768 MiB 镜像生成；Duo 64M 实机已验证 SD 卡上的首个写事务、文件写删、断电持久化与大文件回收。
 
 ## 7. 调试与 QEMU 替代验证
 
@@ -178,8 +178,8 @@ ssh root@192.168.42.1      # root / milkv
 
 ## 8. 已知限制
 
-- 默认根文件系统在 RAM 中，重启丢失；可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像，SDHCI 真机读写尚未验证，且无加密/权限隔离/fsck；官方 ext4 p2 默认不挂载、不改写。
+- 默认根文件系统在 RAM 中，重启丢失；可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像，已在 Duo 64M 实机验证（Duo 256M 待验证）；无加密/权限隔离/fsck，挂载期间拔卡/介质错误会 panic；官方 ext4 p2 默认不挂载、不改写。
 - 仅使用主 C906 核与 UART0/DWC2/SDHCI；不管理/不启动第二颗 C906L、8051、TPU、摄像头、网口 PHY 等外设。第二颗 C906L 只保留而不占用。
 - 64M 机型内存较小：内嵌 4 MiB ramfs（.bss 可写副本）+ 内核约 9.2 MiB 镜像，页分配器初始约 52.06 MiB；不适合运行大量进程/大文件缓存。SDHCI 持久化时数据在卡上，但文件系统缓存仍占少量 RAM（160 个 1 KiB 缓冲）。
-- 已实机验证启动、LED 心跳、DWC2 CDC-NCM 枚举、NCM 控制/通知、DHCP、SSH 登录（macOS 主机）；串口 UART0、RNDIS、Linux/Windows 主机、V2 官方基础卡与 Duo 256M 尚未实机验证，首次使用请按第 6 节检查。
+- 已实机验证启动、LED 心跳、DWC2 CDC-NCM 枚举、NCM 控制/通知、DHCP、SSH 登录（macOS 主机）及 SDHCI p2 持久根盘（首启只读、写删、断电持久化、`usertests writebig` 回收）；串口 UART0、RNDIS、Linux/Windows 主机、V2 官方基础卡与 Duo 256M 尚未实机验证，首次使用请按第 6 节检查。
 - SSH 安全边界（固定演示主机密钥、公开默认密码 `milkv`、无硬件熵源、6-worker 有界并发池与无握手超时等）见 [SECURITY.md](../SECURITY.md)，本系统仅用于教学/实验与可信网络调试；不要暴露到不可信网络。

@@ -37,9 +37,9 @@
 - **Duo 64M 与 Duo 256M 镜像不可混用**；Duo 256M 必须保持 pin 35 断开以 RISC-V 核启动。
 - 启动后主机通过 USB CDC-NCM 获得 `192.168.42.x`，板端地址 `192.168.42.1`，默认登录 `ssh root@192.168.42.1`，密码 `milkv`。
 - **安全警告**：镜像含公开默认密码、固定演示 SSH 主机密钥且无硬件 RNG，仅适用于可信 USB 直连的教学/调试；不要将 USB 网卡桥接到局域网/公网，详见 [docs/FLASHING.md](docs/FLASHING.md) 与 [SECURITY.md](SECURITY.md)。
-- **验证状态**：Duo 64M 的启动、LED 心跳、CDC-NCM、DHCP 与 SSH 登录已在实机（macOS 主机）验证；Duo 256M 尚未实机验证（共享代码与构建产物已做 FIT/LZMA/DTB/整卡镜像校验）。
+- **验证状态**：Duo 64M 的启动、LED 心跳、CDC-NCM、DHCP、SSH 登录与 **SDHCI p2 持久根盘**（读写、断电重启持久化、`usertests writebig` 回收）已在实机（macOS 主机）验证；Duo 256M 尚未实机验证（共享代码与构建产物已做 FIT/LZMA/DTB/整卡镜像校验）。
 
-> **开发分支（`main`）新增，尚未包含在 v1.0.0 Release 资产中（`v1.0.0` 资产保持不变）**：Duo 256M 页分配器扩展到官方 DTB 的 254 MiB 边界（`0x8fe00000`，保留顶部 2 MiB `fast_image`）；可选 SDHCI p2 持久根文件系统、双级间接（单文件上限约 64 MiB）、128 块日志/160 块缓存与串行化写事务；内核 PTY/回环 TCP/非阻塞管道、6-worker 并发 `sshd`（rekey/转发/SFTP/legacy SCP）、新版 bash 风格 shell，以及默认打包的 `vela-top`/`vela-ed` 原生移植。默认整卡镜像仍使用 RAM 根文件系统；持久化需用 `tools/make_persistent_sd.py` 显式生成 p2 镜像，SDHCI 实机读写尚待验证。详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
+> **开发分支（`main`）新增，尚未包含在 v1.0.0 Release 资产中（`v1.0.0` 资产保持不变）**：Duo 256M 页分配器扩展到官方 DTB 的 254 MiB 边界（`0x8fe00000`，保留顶部 2 MiB `fast_image`）；可选 SDHCI p2 持久根文件系统、双级间接（单文件上限约 64 MiB）、128 块日志/160 块缓存与串行化写事务；内核 PTY/回环 TCP/非阻塞管道、6-worker 并发 `sshd`（rekey/转发/SFTP/legacy SCP）、新版 bash 风格 shell，以及默认打包的 `vela-top`/`vela-ed` 原生移植。默认整卡镜像仍使用 RAM 根文件系统；持久化需用 `tools/make_persistent_sd.py` 显式生成 p2 镜像。SDHCI 持久化 p2 根盘已在 Duo 64M 实机验证读写与断电持久化，Duo 256M 仍待实机验证。详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
 
 ---
 
@@ -194,7 +194,7 @@ bootm 0x81400000#config-sg2002_milkv_duo256m_musl_riscv64_sd
 1. 准备 microSD 卡（> 1 GB），烧录官方 **Duo 64M RISC-V** 镜像。官方文档建议 64M 使用 **V1 SDK** 镜像（如 `milkv-duo-sd-v1.1.4.img`）；也可使用 V2 SDK 的 `milkv-duo-musl-riscv64-sd_v2.0.x.img`。Duo 64M（CV1800B）没有 Cortex-A53，也不涉及 pin 35 的 RISC-V/ARM 切换。
 2. 挂载 SD 卡 p1 FAT 分区，**备份**原有 `boot.sd` 与 `fip.bin`。
 3. 用 `zig-out/duo64/boot.sd` 覆盖 p1 的 `boot.sd`（保留 `fip.bin` 与 p2 rootfs 不变）。这个 FIT 同时包含 V1 与 V2 两个配置名及对应官方 DTB；stock U-Boot 无论按默认配置还是按 `config-cv1800b_milkv_duo_sd` / `config-cv1800b_milkv_duo_musl_riscv64_sd` 查找都能命中。
-4. 插卡上电（USB-C 供电/数据；可选串口：pin16 TX→白线、pin17 RX→绿线、pin18 GND→黑线，3.3V TTL，115200 8N1）。stock U-Boot 应自动加载我们的 FIT，串口出现内核日志、`DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)` 与 `init: starting sh`。默认官方 ext4 p2 会被 SDHCI 探测拒绝并回退 RAM 根盘；显式制作 p2 持久化镜像的方法见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)（SDHCI 路径待实机验证）。
+4. 插卡上电（USB-C 供电/数据；可选串口：pin16 TX→白线、pin17 RX→绿线、pin18 GND→黑线，3.3V TTL，115200 8N1）。stock U-Boot 应自动加载我们的 FIT，串口出现内核日志、`DWC2 NCM gadget initialized ...`、`sshd: listening on port 22 (user root, password auth)` 与 `init: starting sh`。默认官方 ext4 p2 会被 SDHCI 探测拒绝并回退 RAM 根盘；显式制作 p2 持久化镜像的方法见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)（Duo 64M 实机验证已通过，Duo 256M 待实机验证）。
 5. USB 网络与 Duo 256M 相同：默认 CDC-NCM + DHCP，板端 `192.168.42.1/24`，主机自动获得 `192.168.42.2–242` 地址，然后：
 
 ```bash
@@ -245,12 +245,12 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 > - 与 Duo 64M 共用内核、DWC2/USB-NCM、DHCP 与 SSH 实现；构建产物已通过 FIT/LZMA/DTB 与整卡镜像结构校验，但 DWC2 寄存器路径、SG2002 UART0 与官方 SDK v2 U-Boot 实际启动仍需在真实 Duo 256M 上确认；
 > - 首次在 256M 上使用请保留官方原卡/原 `boot.sd` 以便恢复，并按 [docs/DUO256.md](docs/DUO256.md) 排查。
 >
-> **`main` 上新增的存储/内存能力也尚未实机验证**：
-> - **SDHCI 持久化根文件系统**（Duo 64M 使用 CV180x pad 偏移，Duo 256M 使用 CV181x pad 偏移）：控制器初始化、卡初始化与 PIO 读/写目前仅通过构建、协议逻辑检查、主机 `sdprobe` 单测与 QEMU 文件系统回归，**未在真实板卡上验证**；默认官方 p2（ext4）会回退 RAM 盘；首次测试前请按 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md) 第 8 节保留原镜像。
+> **`main` 上新增的存储/内存能力**：
+> - **SDHCI 持久化根文件系统**（Duo 64M 使用 CV180x pad 偏移，Duo 256M 使用 CV181x pad 偏移）：**Duo 64M 已实机验证**（p2 合法 Vela FS 挂载为 `sd0` 768 MiB、首启只读不写卡、写入后断电重启持久化、`usertests writebig` 600 块双级间接回收通过）；Duo 256M 尚未实机验证。默认官方 p2（ext4）仍会校验失败并回退 RAM 盘；首次测试前请按 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md) 第 8 节保留原镜像。
 > - **Duo 256M 254 MiB 内存扩展**（`phy_stop=0x8fe00000`，保留顶部 2 MiB fast_image）：构建/边界校验通过，尚未实机运行；Duo 64M 的 `phy_stop` 保持 `0x83f40000`。
 > - **文件系统 v2**（68 字节 `dinode`/15 inodes per block、双级间接、128 块日志/160 块缓存）：已在 QEMU `qemu` / `qemu-ramdisk` 与 `usertests` 中验证；不兼容旧版镜像 layout，SD 卡 p2 需用新工具重新生成。
 >
-> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net）；`tools/test-qemu.sh` 15 组端到端测试（exec/pty、并发 SSH sessions、shell 行编辑与语法、SFTP/legacy SCP、rekey、`-L/-R` 转发、`vela-top`/`vela-ed`）以及 `usertests`（含 PTY/rename/loopback）在 Debug 与 ReleaseSafe 均通过；768 MiB 文件系统另验证只读首启、断电重启持久化、日志回放与 `usertests bigdisk` 9000 块多图回收；NCM/RNDIS/DHCP、`sdprobe`（5 组）单元测试与 `ssh-host-test` 通过。`main` 的 PTY/新 shell/SSH 扩展/原生工具尚未在 Duo 实机上验证。
+> 共享软件路径已通过 QEMU 验证：`qemu`、`qemu-sbi`、`qemu-ramdisk`（含 OpenSBI S-mode、SBI 定时器、轮询控制台、内嵌 ramdisk、virtio-net）；`tools/test-qemu.sh` 15 组端到端测试（exec/pty、并发 SSH sessions、shell 行编辑与语法、SFTP/legacy SCP、rekey、`-L/-R` 转发、`vela-top`/`vela-ed`）以及 `usertests`（含 PTY/rename/loopback）在 Debug 与 ReleaseSafe 均通过；768 MiB 文件系统另验证只读首启、断电重启持久化、日志回放与 `usertests bigdisk` 9000 块多图回收；NCM/RNDIS/DHCP、`sdprobe`（5 组）单元测试与 `ssh-host-test` 通过。SDHCI p2 持久根盘已在 Duo 64M 实机验证；`main` 的 PTY/新 shell/SSH 扩展/原生工具尚未在 Duo 实机上验证。
 
 ---
 
@@ -261,7 +261,7 @@ zig build duo-image -Dplatform=duo256 -Doptimize=ReleaseSafe -Dduo-usb-net=rndis
 | `qemu`（默认） | QEMU M-mode `-bios none` | PLIC + 16550 中断 | virtio-blk | virtio-net（MMIO v2） | 最快回归测试；已通过全部脚本测试 |
 | `qemu-sbi` | OpenSBI → S-mode 0x80200000 | 10 ms 轮询 16550 | virtio-blk（轮询） | virtio-net | 验证 S-mode / SBI 定时器 / 轮询路径；已测试 |
 | `qemu-ramdisk` | OpenSBI → S-mode 0x80200000 | 同 `qemu-sbi` | **内嵌 fs.img** | virtio-net | 与 Duo 最接近的软件路径；已测试 |
-| `duo64` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 4 MiB ramfs 回退；可选 SDHCI p2 持久 FS（768 MiB） | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo（CV1800B，64 MiB / 管理到 `0x83f40000`）；**v1.0.0 已实机验证 NCM/DHCP/SSH（macOS）；SDHCI、串口、RNDIS 未实机验证** |
+| `duo64` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 内嵌 4 MiB ramfs 回退；可选 SDHCI p2 持久 FS（768 MiB，**已实机验证**） | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo（CV1800B，64 MiB / 管理到 `0x83f40000`）；**v1.0.0 已实机验证 NCM/DHCP/SSH（macOS）；main 已在实机验证 SDHCI p2 持久根盘；串口、RNDIS 未实机验证** |
 | `duo256` | U-Boot `bootm boot.sd` (FIT) → S-mode 0x80200000 | DW-APB UART0 轮询 | 同上（SDHCI 使用 CV181x pad 配置） | DWC2：默认 CDC-NCM，`-Dduo-usb-net=rndis` 可切换 | Milk-V Duo 256M（SG2002，256 MiB / 管理到 `0x8fe00000`）；**编译 + 协议单测 + FIT/镜像校验，尚未实机验证** |
 
 常用构建选项：
@@ -423,7 +423,7 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 - `tools/test-qemu.sh` 中的 1.45 MiB `cat sshd ×8` 服务端 rekey 传输在 6 秒内字节一致（3840 字节管道 + 64 帧收包队列修复后）；`ssh -L/-R` 通过真实 QEMU slirp hostfwd 与主机 echo 服务端验证。
 - `zig build duo-image -Dplatform=duo64/duo256 -Doptimize=ReleaseSafe` 重新构建通过，并用 `dumpimage -l` 校验：`boot.sd` 均为 LZMA `kernel-1`、配置名（Duo 64M 含 V1/V2 双配置，Duo 256M 单配置）和 `fdt-1/fdt-2` SHA-256 与 `tools/*.dtb` 一致（产物大小与最新内存布局已同步到构建产物小节）。
 - 发布资产：`v1.0.0` GitHub Release 的镜像/`boot.sd`/`SHA256SUMS` 保持不变；上述 SSH rekey/转发/SFTP/SCP、新 shell、PTY/回环 TCP、`vela-top`/`vela-ed` 与内核修改均属于 `main` 开发分支，尚未生成新 Release 资产。
-- **尚未实机验证**：Duo 64M / Duo 256M 上的上述新功能实机路径（PTY shell/行编辑、rekey、SFTP/legacy SCP、端口转发、`vela-top`/`vela-ed`）；以及此前的 SDHCI 持久化 p2 根盘、Duo 256M 254 MiB 内存扩展。Duo 64M 仅验证过 v1.0.0 的 FIT 启动、LED 心跳、CDC-NCM/DHCP 与旧版 SSH 登录；Duo 256M 未实机验证。
+- **实机验证状态**：Duo 64M 已验证 v1.0.0 的 FIT 启动、LED 心跳、CDC-NCM/DHCP 与 SSH 登录，并在 `main` 上额外验证了 SDHCI p2 持久根盘（读写、断电持久化、`writebig` 回收）；Duo 256M 未实机验证。Duo 64M / Duo 256M 上的其余新功能（PTY shell/行编辑、rekey、SFTP/legacy SCP、端口转发、`vela-top`/`vela-ed`）及 Duo 256M 254 MiB 内存扩展仍待实机验证。
 
 ---
 
@@ -433,7 +433,7 @@ mkfs/                    文件系统镜像生成器（按 basename 处理任意
 - **并发 sshd 资源边界**：`sshd` 为 6 个持久 worker 的有界并发池，每个 worker 同时只处理一个连接；6 个空闲/慢速握手会话即可占满池，后续连接在 backlog 8 中排队或被丢弃（无每连接握手超时/连接数配额）。每个连接仍只支持一个 session 通道；SFTP 元数据修改仅返回成功不生效、无符号链接/配额/限速；legacy SCP 文件名限单路径分量且目录深度 ≤8；单连接同时打开的 SFTP 句柄最多 12 个。worker 崩溃会被父进程重启，但该连接及其子任务会中断。
 - **QEMU slirp `hostfwd`**：极快速连续重连（毫秒级）可能触发 slirp 端口回收延迟；`tools/test-qemu.sh` 在独立连接间保留 1 秒间隔，并用独立的 setsid 进程组清理后台 `ssh -L/-R`，真实 USB 网卡不经过 slirp。
 - **原生工具边界**：`vela-top` 仅基于 `meminfo/procinfo/fsinfo` 采样，CPU 占用由 10 ms tick 近似、多核显示为系统平均，不提供 loadavg、网络吞吐、磁盘 I/O 字节计数、GPU/温度等面板；`vela-ed` 为单文件终端编辑器（核心 Vim 风格模态编辑、语法高亮、撤销、Unicode、`:w`/`:q`/`:wq` 等，无需 libc），不提供完整 Vim 插件/外部命令/多窗口。二者为 3 页用户栈与软件浮点编译（内核不启用/保存用户 FPU），内存分配通过 `sbrk` 空闲链表；受 3 页栈限制，避免在栈上放大数组（已移到模块全局）。
-- **根文件系统默认位于 RAM**：默认重启后修改丢失（`ramdisk` 约 4 MiB BSS + 4 MiB rodata；`vela-top`/`vela-ed`/`scp` 内置使 `fs.img` 更满，但仍为 4 MiB 固定镜像）。可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像；SDHCI 实机读写尚未验证，且无加密/权限隔离/fsck，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
+- **根文件系统默认位于 RAM**：默认重启后修改丢失（`ramdisk` 约 4 MiB BSS + 4 MiB rodata；`vela-top`/`vela-ed`/`scp` 内置使 `fs.img` 更满，但仍为 4 MiB 固定镜像）。可选 SDHCI p2 持久根盘（768 MiB、4096 inode、单文件上限约 64 MiB）需显式生成镜像；已在 Duo 64M 实机验证读写与断电持久化（Duo 256M 待验证），且无加密/权限隔离/fsck，详见 [docs/PERSISTENT_SD.md](docs/PERSISTENT_SD.md)。
 - **CPU 核数限制**：Duo 64M 的第二颗 C906L 运行 vendor FreeRTOS（`fast_image`），Duo 256M 的另一核是 ARM Cortex-A53；本系统在真实板卡上只使用主 C906（hart 0），QEMU M-mode 通过 `-smp 3` 支持多 hart 调度；可用内存：Duo 64M 初始约 52.06 MiB、Duo 256M 初始约 242.81 MiB，QEMU 128 MiB。
 - **网络子集**：无 DHCP 客户端、无路由转发/NAT、无 IP 分片/乱序重组、无 UDP socket API（UDP 仅用于内核 DHCP 服务器）、无窗口缩放、无拥塞控制；TCP 校验和/长度异常包丢弃，无 SACK/时间戳等扩展；回环仅将 `127/8` 归一为本机地址，端口转发目标限制为 IPv4 字面量或 `localhost`。
 - **官方差异**：本系统不运行官方 Linux rootfs/内核，仅替换 `boot.sd` 并复用官方 FSBL/OpenSBI/U-Boot；详见 [docs/OFFICIAL_COMPLIANCE.md](docs/OFFICIAL_COMPLIANCE.md)。

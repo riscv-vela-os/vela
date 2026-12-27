@@ -232,5 +232,5 @@ Duo 64M / Duo 256M 使用 U-Boot `bootm` 加载 FIT `boot.sd`；`Image` 也可�
    - `vela-top`/`vela-ed` 版本/帮助/渲染/交互退出与 `:wq` 保存。
 3. xv6 `usertests -q`（Debug/ReleaseSafe）：完整进程/VM/文件系统/管道回归，并含 `ptytest`、`renamelseektest`、`loopbacktest`（主动 connect、回环数据、`shutdown(SHUT_WR)` 半关闭）；`USERSTACK=3` 同时满足 `bigargtest` 与 `sshd` 栈峰值。另手工验证 6 路并发 SSH 会话，以及用 `kill` 终止一个 worker 后父进程日志 `sshd: worker ... exited; restarting` 且服务自动恢复。
 4. 单元测试：`zig test kernel/net/rndis.zig` / `ncm.zig` / `dhcp.zig` / `kernel/fs/sdprobe.zig`（RNDIS/NCM/DHCP/SD 探测）。
-5. 文件系统/持久化：`tools/make_persistent_sd.py` 生成 768 MiB 镜像（含预建 `/console`、`/dev`、`/dev/null`）并复核超级块/日志/位图/根 inode/根目录；`--base/--out` 校验 MBR/p1 不变；QEMU 已覆盖 768 MiB 只读首启、断电重启持久化、日志回放与大文件多图回收（`usertests bigdisk`）；SDHCI 真机读写与 Duo 256M 254 MiB 内存扩展仍待实机（见 `PERSISTENT_SD.md`、`DUO256.md`）。
+5. 文件系统/持久化：`tools/make_persistent_sd.py` 生成 768 MiB 镜像（含预建 `/console`、`/dev`、`/dev/null`）并复核超级块/日志/位图/根 inode/根目录；`--base/--out` 只写 p2 并复核 MBR/p2 超级块；QEMU 已覆盖 768 MiB 只读首启、断电重启持久化、日志回放与大文件多图回收（`usertests bigdisk`）；**Duo 64M 实机已验证 SDHCI p2 持久根盘读写、断电持久化与 `usertests writebig` 回收**；Duo 256M SDHCI 与 254 MiB 内存扩展仍待实机（见 `PERSISTENT_SD.md`、`DUO256.md`）。
 6. 硬件：按 `docs/DUO64.md`、`docs/DUO256.md` 清单验证；`duo-image` 的 FIT 结构/配置名/DTB 哈希/LZMA 内容用 `dumpimage`/解包校验。上述新 SSH/shell/工具功能在实机上均未验证。

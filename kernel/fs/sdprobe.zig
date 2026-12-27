@@ -305,12 +305,11 @@ pub fn validateBlockUsed(
 /// Probe partition 2 (the official Linux rootfs slot) for a Vela FS.
 /// Only partition 2 is considered: partition 1 is the boot FAT and we never
 /// want to accidentally mount an unrelated partition containing FS magic.
-/// The superblock is read from partition byte offset 1024..2047 (FS block 1),
-/// which fits in two 512-byte sectors.
+/// The 32-byte superblock is at partition byte offset 1024, i.e. the first
+/// 32 bytes of the first 512-byte sector of FS block 1.
 pub fn probePartition2(
     mbr: *const [sector_size]u8,
-    sb_low: *const [sector_size]u8,
-    sb_high: *const [sector_size]u8,
+    sb_sector: *const [sector_size]u8,
     expected_log_size: u32,
     inodes_per_block: u32,
 ) ProbeError!SuperblockInfo {
@@ -320,8 +319,7 @@ pub fn probePartition2(
     if (part.sectors <= 2) return error.InvalidPartition;
 
     var sb: [32]u8 = undefined;
-    @memcpy(sb[0..16], sb_low[0..16]);
-    @memcpy(sb[16..32], sb_high[0..16]);
+    @memcpy(&sb, sb_sector[0..32]);
 
     const max_blocks: u32 = @intCast(@min(@as(u64, part.sectors) / 2, std.math.maxInt(u32)));
     var info = try validateSuperblock(&sb, max_blocks, expected_log_size, inodes_per_block);
@@ -437,31 +435,32 @@ test "superblock rejects wrong magic, truncated size, and inconsistent layout" {
     try std.testing.expectError(error.BadLayout, validateSuperblock(&sb, 4096, 128, 15));
 }
 
-test "partition 2 probe checks MBR and reads superblock across two sectors" {
+test "partition 2 probe checks MBR and parses contiguous 32-byte superblock" {
     const mbr = makeTestMbr(262145, 1_572_864, 0x83);
-    var low: [sector_size]u8 = @splat(0);
-    var high: [sector_size]u8 = @splat(0);
+    var sector: [sector_size]u8 = @splat(0);
     var sb: [32]u8 = undefined;
     makeTestSuperblock(&sb, 786_432, 4096, 128, 15);
-    @memcpy(low[0..16], sb[0..16]);
-    @memcpy(high[0..16], sb[16..32]);
+    // The superblock is the first 32 bytes of FS block 1/sector p2+2; all
+    // fields (including n_log/inode_start/bitmap_start) are in this sector.
+    @memcpy(sector[0..32], sb[0..32]);
 
-    const info = try probePartition2(&mbr, &low, &high, 128, 15);
+    const info = try probePartition2(&mbr, &sector, 128, 15);
     try std.testing.expectEqual(@as(u32, 262145), info.part_start);
     try std.testing.expectEqual(@as(u32, 786_432), info.fs_blocks);
+    try std.testing.expectEqual(@as(u32, 404), info.bitmap_start);
 
     // ext4 superblock does not carry our magic -> must fall back.
-    putU32le(low[0..4], 0x0010_0000);
-    try std.testing.expectError(error.BadMagic, probePartition2(&mbr, &low, &high, 128, 15));
+    putU32le(sector[0..4], 0x0010_0000);
+    try std.testing.expectError(error.BadMagic, probePartition2(&mbr, &sector, 128, 15));
 
     // Missing / invalid p2.
     const empty_mbr = makeTestMbr(0, 0, 0);
-    try std.testing.expectError(error.MissingPartition, probePartition2(&empty_mbr, &low, &high, 128, 15));
+    try std.testing.expectError(error.MissingPartition, probePartition2(&empty_mbr, &sector, 128, 15));
 
     // Bad MBR signature.
     var bad_mbr = mbr;
     bad_mbr[510] = 0;
-    try std.testing.expectError(error.BadMbrSignature, probePartition2(&bad_mbr, &low, &high, 128, 15));
+    try std.testing.expectError(error.BadMbrSignature, probePartition2(&bad_mbr, &sector, 128, 15));
 }
 
 test "journal header bounds and root inode checks" {

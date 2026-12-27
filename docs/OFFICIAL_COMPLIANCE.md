@@ -4,7 +4,7 @@
 
 > **实机验证更新（2026-12-26）**：Milk-V Duo 64M（CV1800B）已实机验证 FIT 启动、蓝灯心跳、macOS CDC-NCM 枚举（`0525:a4a1`）、NCM 控制/通知、DHCP 与 SSH 登录；Linux/Windows 主机、串口、RNDIS 及 Milk-V Duo 256M（SG2002）尚未实机验证。发布镜像与烧录说明见 [FLASHING.md](FLASHING.md) 与 GitHub Releases。
 >
-> **`main` 开发分支新增且尚未实机验证**：Duo 256M 的 `phy_stop` 扩展到官方 DTB 的 254 MiB 边界 `0x8fe00000`（顶部 2 MiB `fast_image` 仍保留）；可选 SDHCI p2 持久根文件系统（`tools/make_persistent_sd.py`，默认官方 ext4 p2 不改写，探测失败回退 RAM 盘）；文件系统 v2（68B dinode、双级间接单文件约 64 MiB、128 块日志、串行化写事务）。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
+> **`main` 开发分支新增**：Duo 256M 的 `phy_stop` 扩展到官方 DTB 的 254 MiB 边界 `0x8fe00000`（顶部 2 MiB `fast_image` 仍保留，待实机验证）；可选 SDHCI p2 持久根文件系统（`tools/make_persistent_sd.py`，默认官方 ext4 p2 不改写，探测失败回退 RAM 盘；**Duo 64M 已实机验证读写与断电持久化，Duo 256M 待验证**）；文件系统 v2（68B dinode、双级间接单文件约 64 MiB、128 块日志、串行化写事务，QEMU/Duo64 实机已覆盖）。详见 [PERSISTENT_SD.md](PERSISTENT_SD.md)。
 
 依据以下官方资料：
 
@@ -43,7 +43,7 @@
 | 内存边界 | 官方 DTB `memory@80000000` 为 `0x80000000..0x83f40000`（63.25 MiB）；顶部 `0x83f40000..0x84000000`（`0xc0000`）为 C906L FreeRTOS `fast_image`；`0x80000000` 起 512 KiB 为 OpenSBI 保留 | `phy_stop=0x83f40000`，页分配器仅管理内核 `end=0x80b30340` 到 `0x83f40000`（初始 13,327 页，约 52.06 MiB；v1.0.0 为 13,457 页）；绝不触碰 FreeRTOS/OpenSBI 区 | 已对齐（实机内存/RTOS 共存待验证） |
 | 推荐镜像 | 官方文档建议 Duo 64M 使用 V1 SDK（`milkv-duo-sd-v1.1.4.img`）；V2 SDK 也有 `milkv-duo-musl-riscv64-sd_v2.0.x.img` | 同时支持 V1 与 V2：FIT `boot.sd` 内含 V1/V2 两个配置和各自官方 DTB（`tools/duo64-v1.dtb`、`tools/duo64-v2.dtb`） | 已对齐（FIT 已用 `dumpimage -l` 与解包内容验证） |
 | FIT 配置名 | V1：`config-cv1800b_milkv_duo_sd`；V2：`config-cv1800b_milkv_duo_musl_riscv64_sd`；V1 U-Boot `CONFIG_LZMA=y`、`# CONFIG_GZIP is not set` | 两个配置同时存在于 `zig-out/duo64/boot.sd`，`default` 为 V1 配置名；共用 **LZMA** `kernel-1`（`LZMA_Alone` 头与官方镜像一致，V1/V2 均可解压），`load/entry=0x80200000`，CRC32/SHA-256 哈希 | 已对齐（LZMA 解压与 DTB 校验通过） |
-| 启动分区/链 | SD >1 GB；p1 FAT32 128 MiB（`fip.bin` + `boot.sd`），p2 ext4 768 MiB；BootROM→FSBL→OpenSBI→U-Boot `sdboot`：`fatload mmc 0 0x81400000 boot.sd; bootm 0x81400000#config-...` | 默认发布/官方基础镜像流程仅替换 p1 `boot.sd`，保留 `fip.bin`/p2；`Image`/`boot.scr`/`kernel.elf` 作手动备用。可选 `tools/make_persistent_sd.py --base ... --out ...` 会在新镜像中把 p2 替换为 Vela 768 MiB 持久 FS（显式 opt-in，MBR/p1 不变，默认不执行） | 符合（持久化 p2 为显式可选功能，待实机验证） |
+| 启动分区/链 | SD >1 GB；p1 FAT32 128 MiB（`fip.bin` + `boot.sd`），p2 ext4 768 MiB；BootROM→FSBL→OpenSBI→U-Boot `sdboot`：`fatload mmc 0 0x81400000 boot.sd; bootm 0x81400000#config-...` | 默认发布/官方基础镜像流程仅替换 p1 `boot.sd`，保留 `fip.bin`/p2；`Image`/`boot.scr`/`kernel.elf` 作手动备用。可选 `tools/make_persistent_sd.py --base ... --out ...` 会在新镜像中把 p2 替换为 Vela 768 MiB 持久 FS（显式 opt-in，MBR/p1 不变，默认不执行） | 符合（持久化 p2 为显式可选功能，Duo 64M 已实机验证，Duo 256M 待验证） |
 | 串口 | UART0 pin16 TX / pin17 RX / pin18 GND，3.3V TTL，115200 8N1；DW-APB UART（32 位、步长 4） | 与 Duo 256M 共用 `uart.zig`、`0x04140000`、poll 模式、不重写分频 | 已对齐（实机串口待验证） |
 | USB 网络 | 官方 V1.1.2+ 默认 CDC-NCM + DHCP；板端 `192.168.42.1/24`，DHCP `.2–.242`，`ssh root@192.168.42.1`（密码 `milkv`）；可选旧 RNDIS | 默认 `-Dduo-usb-net=ncm`，保留 `-Dduo-usb-net=rndis`；复用 DWC2（`0x04340000`）、USB2 PHY（`syscon+0x48`）、`clk-cv1800`/`cv18xx-reset`（清 bypass、active-low 复位）序列、NCM 通知/ZLP/D0PID、同一 DHCP 与 SSH 实现；DHCP UDP 校验和按实际目的 IP（含广播）验证 | 已对齐；CV1800B + macOS NCM/DHCP/SSH 已实机验证（RNDIS/Linux/Windows/串口待验证） |
 | 内核镜像 | U-Boot `bootm` FIT，FDT `flat_dt`，kernel `load/entry=0x80200000` | 与 Duo 256M 同格式的 64 字节头 `Image`（`jal +64` 到 `0x80200040`）；0x80200000 对齐基址（规避 Zig LLD 非对齐丢 `.rodata`） | 符合 |
@@ -52,7 +52,7 @@
 
 ## 2. 与官方镜像的已知差异（有意为之）
 
-1. **不运行 Linux / Buildroot rootfs**：本系统是独立 xv6 风格内核，不挂载官方 p2 ext4 rootfs；默认根文件系统为内嵌 4 MiB xv6 FS（掉电丢失）。官方 `fip.bin`（FSBL/OpenSBI/U-Boot）与 p2 分区在默认流程中不被修改、p2 不使用；仅当用户显式运行 `tools/make_persistent_sd.py --base ... --out ...` 生成新镜像时，p2 会被替换为 Vela 768 MiB 持久 FS（新镜像不保留 Linux rootfs；PIO SDHCI 真机尚未验证）。
+1. **不运行 Linux / Buildroot rootfs**：本系统是独立 xv6 风格内核，不挂载官方 p2 ext4 rootfs；默认根文件系统为内嵌 4 MiB xv6 FS（掉电丢失）。官方 `fip.bin`（FSBL/OpenSBI/U-Boot）与 p2 分区在默认流程中不被修改、p2 不使用；仅当用户显式运行 `tools/make_persistent_sd.py --base ... --out ...` 生成新镜像时，p2 会被替换为 Vela 768 MiB 持久 FS（新镜像不保留 Linux rootfs；PIO SDHCI 已在 Duo 64M 实机验证，Duo 256M 待验证）。
 2. **不实现官方 `boot.sd` 的 Linux 内核**：我们替换 `boot.sd` 为可被同一 U-Boot `sdboot` 流程加载的 FIT 镜像；FIT 的配置名、架构、OS、加载/入口地址、压缩、哈希格式均满足 U-Boot `bootm`。
 3. **默认密码与主机密钥**：密码与官方一致为 `milkv`，但 SSH 主机密钥为固定演示密钥、不持久化；不是生产级安全配置。`sshd` 的加固与威胁边界见 [SECURITY.md](../SECURITY.md)。
 4. **USB 网络默认 NCM，RNDIS 可选**：官方 V1.1.2+ 默认 NCM；为兼容最初需求，仍可通过 `-Dduo-usb-net=rndis` 构建 RNDIS gadget。两种模式均使用 `192.168.42.1` + DHCP。
