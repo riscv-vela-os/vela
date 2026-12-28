@@ -1,0 +1,33 @@
+i64 fib(i64 n) {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+i64 parse_i64(u8* s) {
+    i64 v = 0;
+    u64 i = 0;
+    while (s[i] >= '0' && s[i] <= '9') {
+        v = v * 10 + (i64)(s[i] - '0');
+        i = i + 1;
+    }
+    return v;
+}
+
+i64 main(i64 argc, u8** argv) {
+    i64 n = 25;
+    if (argc > 1) {
+        n = parse_i64(argv[1]);
+        if (n < 0 || n > 40) {
+            eprintln("usage: fib [0..40]");
+            return 1;
+        }
+    }
+    print("fib(");
+    print_i64(n);
+    print(") = ");
+    print_i64(fib(n));
+    putchar(10);
+    return 0;
+}

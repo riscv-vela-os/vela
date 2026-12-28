@@ -1,0 +1,713 @@
+// langtest.vl: comprehensive VelaLang language/runtime regression test.
+// Prints only on failure; ends with LANGTEST PASS on success.
+
+i64 failures = 0;
+
+void check(bool ok, u8* name) {
+    if (!ok) {
+        eprint("FAIL: ");
+        eprintln(name);
+        failures = failures + 1;
+    }
+}
+
+void check_i64(i64 got, i64 want, u8* name) {
+    if (got != want) {
+        eprint("FAIL: ");
+        eprint(name);
+        eprint(" got=");
+        print_i64(got);
+        eprint(" want=");
+        print_i64(want);
+        putchar(10);
+        failures = failures + 1;
+    }
+}
+
+void check_u64(u64 got, u64 want, u8* name) {
+    if (got != want) {
+        eprint("FAIL: ");
+        eprint(name);
+        eprint(" got=");
+        print_u64(got);
+        eprint(" want=");
+        print_u64(want);
+        putchar(10);
+        failures = failures + 1;
+    }
+}
+
+// ---- globals and relocations -------------------------------------------
+i64 g_init = 1234567;
+u64 g_hex = 0x123456789abcdef0;
+i8 g_i8 = -100;
+u8 g_u8 = 250;
+bool g_flag = true;
+u8* g_msg = "global-message";
+u8 g_buf[8] = "abc";
+i64 g_zero;
+i32 g_neg = -2147483647 - 1;
+i64* g_ptr = &g_init;
+i64 g_arr[4] = { 10, 20, 30, 40 };
+i64 g_sum = 7 + 8 * 9 - 2;
+
+// ---- forward prototype ------------------------------------------------
+i64 later_add(i64 a, i64 b);
+
+// ---- structs ----------------------------------------------------------
+struct Inner {
+    i32 a;
+    u8 b;
+}
+
+struct Outer {
+    i64 x;
+    Inner in;
+    u8 tag;
+    i64 arr[3];
+}
+
+struct Pair {
+    u64 lo;
+    u64 hi;
+}
+
+struct Node {
+    i64 val;
+    Node* next;
+}
+
+void make_inner(Inner* out, i32 a, u8 b) {
+    out->a = a;
+    out->b = b;
+}
+
+// ---- functions --------------------------------------------------------
+i64 add3(i64 a, i64 b, i64 c) {
+    return a * 10000 + b * 100 + c;
+}
+
+i64 mix8(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h) {
+    return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;
+}
+
+i64 sum8(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h) {
+    return a + b + c + d + e + f + g + h;
+}
+
+bool is_even(i64 v) {
+    return v % 2 == 0;
+}
+
+i64 fact(i64 n) {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+i64 later_add(i64 a, i64 b) {
+    return a + b + 5;
+}
+
+i64 side_effects = 0;
+
+bool bump_true() {
+    side_effects = side_effects + 1;
+    return true;
+}
+
+bool bump_false() {
+    side_effects = side_effects + 1;
+    return false;
+}
+
+// Stress register pressure / spills with many simultaneously live values.
+i64 pressure() {
+    i64 a0 = 1;
+    i64 a1 = 2;
+    i64 a2 = 3;
+    i64 a3 = 4;
+    i64 a4 = 5;
+    i64 a5 = 6;
+    i64 a6 = 7;
+    i64 a7 = 8;
+    i64 a8 = 9;
+    i64 a9 = 10;
+    i64 a10 = 11;
+    i64 a11 = 12;
+    i64 a12 = 13;
+    i64 a13 = 14;
+    i64 a14 = 15;
+    i64 a15 = 16;
+    i64 a16 = 17;
+    i64 a17 = 18;
+    i64 a18 = 19;
+    i64 a19 = 20;
+    i64 a20 = 21;
+    i64 a21 = 22;
+    i64 a22 = 23;
+    i64 a23 = 24;
+    i64 a24 = 25;
+    i64 a25 = 26;
+    i64 a26 = 27;
+    i64 a27 = 28;
+    i64 a28 = 29;
+    i64 a29 = 30;
+    i64 a30 = 31;
+    i64 a31 = 32;
+    i64 t = later_add(100, 200);
+    // Use all values after the call so most must be callee-saved or spilled.
+    i64 s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    s = s + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15;
+    s = s + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23;
+    s = s + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + t;
+    return s;
+}
+
+// Big local frame (> 2048 bytes) plus spills to exercise far stack offsets.
+i64 big_frame(i64 seed) {
+    u8 big[3000];
+    u64 i = 0;
+    while (i < 3000) {
+        big[i] = (u8)(i + (u64)seed);
+        i = i + 1;
+    }
+    i64 x0 = seed + 1;
+    i64 x1 = seed + 2;
+    i64 x2 = seed + 3;
+    i64 x3 = seed + 4;
+    i64 x4 = seed + 5;
+    i64 x5 = seed + 6;
+    i64 x6 = seed + 7;
+    i64 x7 = seed + 8;
+    i64 x8 = seed + 9;
+    i64 x9 = seed + 10;
+    i64 x10 = seed + 11;
+    i64 x11 = seed + 12;
+    i64 x12 = seed + 13;
+    i64 x13 = seed + 14;
+    i64 x14 = seed + 15;
+    i64 x15 = seed + 16;
+    i64 x16 = seed + 17;
+    i64 x17 = seed + 18;
+    i64 x18 = seed + 19;
+    i64 x19 = seed + 20;
+    i64 callv = later_add(x0, x19);
+    u64 sum = 0;
+    i = 0;
+    while (i < 3000) {
+        sum = sum + big[i];
+        i = i + 1;
+    }
+    if (sum > 0) {
+        sum = (sum % 1000) + (u64)(x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13 + x14 + x15 + x16 + x17 + x18);
+    }
+    return (i64)sum + callv + x0;
+}
+
+// ---- main -------------------------------------------------------------
+i64 main(i64 argc, u8** argv) {
+    if (argc > 1 && strcmp(argv[1], "--exit42") == 0) {
+        return 42;
+    }
+
+    // 1. Globals and relocations.
+    check_i64(g_init, 1234567, "g_init");
+    check_u64(g_hex, 0x123456789abcdef0, "g_hex");
+    check_i64((i64)g_i8, -100, "g_i8");
+    check_u64((u64)g_u8, 250, "g_u8");
+    check(g_flag, "g_flag");
+    check_i64(strcmp(g_msg, "global-message"), 0, "g_msg");
+    check_i64(strcmp(g_buf, "abc"), 0, "g_buf");
+    check_i64(g_zero, 0, "g_zero");
+    check_i64((i64)g_neg, -2147483648, "g_neg");
+    check(g_ptr == &g_init, "g_ptr");
+    check(*g_ptr == 1234567, "g_ptr deref");
+    check_i64(g_arr[0] + g_arr[1] + g_arr[2] + g_arr[3], 100, "g_arr");
+    check_i64(g_sum, 7 + 8 * 9 - 2, "g_sum");
+
+    // 2. Integer semantics and normalization.
+    i8 s8 = -100;
+    u8 u8v = 200;
+    i16 s16 = -30000;
+    u16 u16v = 60000;
+    i32 s32 = -2000000000;
+    u32 u32v = 4000000000;
+    i64 s64 = -9000000000000000000;
+    u64 u64v = 18000000000000000000;
+    check_i64((i64)s8, -100, "i8");
+    check_u64((u64)u8v, 200, "u8");
+    check_i64((i64)s16, -30000, "i16");
+    check_u64((u64)u16v, 60000, "u16");
+    check_i64((i64)s32, -2000000000, "i32");
+    check_u64((u64)u32v, 4000000000, "u32");
+    check_i64(s64, -9000000000000000000, "i64");
+    check_u64(u64v, 18000000000000000000, "u64");
+
+    // Narrow wrapping and zero/sign extension.
+    u8 ua = 250;
+    u8 ub = 10;
+    u8 uc = ua + ub;
+    check_u64((u64)uc, 4, "u8 wrap");
+    i8 sa = 100;
+    i8 sb = 50;
+    i8 sc = sa + sb;
+    check_i64((i64)sc, -106, "i8 wrap");
+    check_u64((u64)(u8)(-1), 255, "cast u8 -1");
+    check_i64((i64)(i8)200, -56, "cast i8 200");
+    check_i64((i64)(i16)40000, -25536, "cast i16 40000");
+    check_i64((i64)(i32)4000000000, -294967296, "cast i32 4e9");
+    check_u64((u64)(i8)-5, 0xfffffffffffffffb, "sign extend cast");
+
+    // Arithmetic, signed/unsigned division and modulo.
+    check_i64(7 / 3, 2, "div +");
+    check_i64(-7 / 3, -2, "div -");
+    check_i64(-7 % 3, -1, "mod -");
+    check_i64(7 % -3, 1, "mod -3");
+    check_u64((u64)18446744073709551615 / 10, 1844674407370955161, "udiv");
+    check_u64((u64)18446744073709551615 % 10, 5, "umod");
+    u64 big = 0xffffffffffffffff;
+    check_u64(big / 3, 6148914691236517205, "udiv var");
+    check_u64(big % 7, 1, "umod var");
+    check_i64(1000000 * 1000000, 1000000000000, "mul64");
+    check_u64((u64)0xffffffffffffffff + 1, 0, "u64 wrap");
+    u32 ua32 = 4294967295;
+    u32 ub32 = ua32 + 1;
+    check_u64((u64)ub32, 0, "u32 wrap");
+    u32 uc32 = ua32 / 2 + 1;
+    check_u64((u64)uc32, 2147483648, "u32 div");
+    u64 hi = 0x8000000000000000;
+    check(hi > 1, "u64 high cmp");
+    check((i64)hi < 0, "i64 high negative");
+
+    // Shifts.
+    check_i64(1 << 40, 1099511627776, "shl");
+    check_i64(-16 >> 2, -4, "ashr");
+    check_u64((u64)0x8000000000000000 >> 63, 1, "lshr");
+    u8 ush = 1;
+    check_u64((u64)(ush << 7), 128, "u8 shl");
+    i8 ssh = -8;
+    check_i64((i64)(ssh >> 1), -4, "i8 ashr");
+    check_u64((u64)(u8)(255 >> 4), 15, "u8 shr");
+
+    // Bitwise operations.
+    check_u64((u64)(0xf0f0 & 0x0ff0), 0x00f0, "and");
+    check_u64((u64)(0xf0f0 | 0x0ff0), 0xfff0, "or");
+    check_u64((u64)(0xf0f0 ^ 0x0ff0), 0xff00, "xor");
+    check_u64((u64)(~0), 0xffffffffffffffff, "bitnot u64");
+    check_i64(~0, -1, "bitnot i64");
+    check_i64(-5, -5, "neg literal");
+    check_i64(-(-42), 42, "neg expr");
+
+    // Comparisons and signed/unsigned.
+    check_i64(3 < 4 ? 1 : 0, 1, "lt");
+    check_i64(4 <= 4 ? 1 : 0, 1, "le");
+    check_i64(5 > 9 ? 1 : 0, 0, "gt");
+    check_i64(5 >= 5 ? 1 : 0, 1, "ge");
+    check_i64(5 == 5 ? 1 : 0, 1, "eq");
+    check_i64(5 != 5 ? 1 : 0, 0, "ne");
+    i64 neg = -1;
+    u64 unm = 1;
+    check(neg < 1, "signed cmp");
+    check(unm > (u64)1 ? false : true, "unsigned cmp setup");
+    check(unm < 2, "unsigned cmp");
+
+    // 3. bool, short-circuit, ternary.
+    bool bt = true;
+    bool bf = false;
+    check(bt && !bf, "bool logic");
+    check(bt || bf, "bool or");
+    side_effects = 0;
+    check(!(bf && bump_true()), "and short circuit");
+    check_i64(side_effects, 0, "and side effect");
+    check(bt || bump_false(), "or short circuit");
+    check_i64(side_effects, 0, "or side effect");
+    check(bt && bump_true(), "and eval");
+    check_i64(side_effects, 1, "and eval side effect");
+    side_effects = 0;
+    check(!(false && bump_true()), "const and short circuit");
+    check_i64(side_effects, 0, "const and side effect");
+    check(true || bump_false(), "const or short circuit");
+    check_i64(side_effects, 0, "const or side effect");
+    check_i64(true ? 33 : (i64)bump_true(), 33, "const ternary");
+    check_i64(side_effects, 0, "const ternary side effect");
+    check_i64(false ? (i64)bump_true() : 44, 44, "const ternary false");
+    check_i64(side_effects, 0, "const ternary false side effect");
+    check_i64(bt ? 11 : 22, 11, "ternary true");
+    check_i64(bf ? 11 : 22, 22, "ternary false");
+    check((bool)5, "cast bool");
+    check(!(bool)0, "cast bool zero");
+    check(bt == true, "bool eq true");
+    check(bf == false, "bool eq false");
+    check(bt != bf, "bool ne");
+
+    // 4. Locals zero-initialization.
+    i64 z0;
+    i64 z1 = 0;
+    u8 zbuf[16];
+    check_i64(z0, 0, "zero local scalar");
+    check_i64(z1, 0, "zero init scalar");
+    u64 zi = 0;
+    while (zi < 16) {
+        if (zbuf[zi] != 0) {
+            failures = failures + 1;
+        }
+        zi = zi + 1;
+    }
+    check_i64((i64)zi, 16, "zero local array");
+
+    // 5. Control flow.
+    i64 acc = 0;
+    for (i64 i = 0; i < 10; i = i + 1) {
+        if (i == 2) {
+            continue;
+        }
+        if (i == 8) {
+            break;
+        }
+        acc = acc + i;
+    }
+    // 0+1+3+4+5+6+7 = 26
+    check_i64(acc, 26, "for break continue");
+    i64 w = 0;
+    while (w < 5) {
+        w = w + 1;
+    }
+    check_i64(w, 5, "while");
+    i64 dw = 0;
+    {
+        dw = 1;
+    }
+    check_i64(dw, 1, "block stmt");
+
+    // Increment/decrement and compound assignment.
+    i64 inc = 5;
+    inc++;
+    ++inc;
+    inc--;
+    check_i64(inc, 6, "inc/dec");
+    i64 post = inc++;
+    check_i64(post, 6, "post inc old");
+    check_i64(inc, 7, "post inc new");
+    i64 pre = --inc;
+    check_i64(pre, 6, "pre dec");
+    i64 comp = 10;
+    comp += 5;
+    comp -= 3;
+    comp *= 4;
+    comp /= 6;
+    comp %= 5;
+    comp <<= 4;
+    comp >>= 2;
+    comp |= 3;
+    comp &= 15;
+    comp ^= 6;
+    // 10+5=15-3=12*4=48/6=8%5=3<<4=48>>2=12|3=15&15=15^6=9
+    check_i64(comp, 9, "compound assign");
+
+    // 6. Pointers and arrays.
+    i64 arr[5] = { 5, 10, 15, 20, 25 };
+    i64* p = &arr[0];
+    check_i64(*p, 5, "ptr deref");
+    check_i64(*(p + 2), 15, "ptr add");
+    p = p + 1;
+    check_i64(*p, 10, "ptr add assign");
+    check_i64(p[3], 25, "ptr index");
+    i64* q = &arr[4];
+    check_i64(q - p, 3, "ptr diff");
+    check(p < q, "ptr lt");
+    check(p != null, "ptr nonnull");
+    p += 1;
+    check_i64(*p, 15, "ptr compound add");
+    i64** pp = &p;
+    check_i64(**pp, 15, "ptr ptr");
+    *p = 99;
+    check_i64(arr[2], 99, "store via ptr");
+    arr[2] = 15;
+
+    i64 mat[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
+    check_i64(mat[1][2], 6, "2d array");
+    check_i64(sizeof(i64), 8, "sizeof i64");
+    check_i64(sizeof(u8), 1, "sizeof u8");
+    check_i64(sizeof(i64*), 8, "sizeof ptr");
+
+    u8 chars[8] = "hello";
+    check_u64(strlen(chars), 5, "u8 array string");
+    check_i64(strcmp(chars, "hello"), 0, "string eq");
+    chars[0] = 'H';
+    check_i64(strcmp(chars, "Hello"), 0, "string mutate");
+
+    // Array decay.
+    i64* ad = arr;
+    check_i64(ad[4], 25, "array decay");
+    check_i64(*arr, 5, "array deref");
+
+    // Null and pointer casts.
+    u8* np = null;
+    check(np == null, "null ptr");
+    np = (u8*)0;
+    check(np == null, "cast null");
+    i64 intp = (i64)&arr[0];
+    i64* bp = (i64*)intp;
+    check_i64(*bp, 5, "ptr int roundtrip");
+
+    // 7. Structs.
+    check_i64(sizeof(Inner), 8, "sizeof Inner");
+    check_i64(sizeof(Outer), 48, "sizeof Outer");
+    Inner inn;
+    make_inner(&inn, 1234, 65);
+    check_i64((i64)inn.a, 1234, "struct out param");
+    check_i64((i64)inn.b, 65, "struct out param field");
+    Inner inn2 = inn;
+    inn2 = inn; // struct assignment lowered to copy
+    check_i64((i64)inn2.a, 1234, "struct copy");
+    Inner inn0;
+    check(inn0.a == 0 && inn0.b == 0, "struct zero init");
+
+    Outer out = { 77, { -5, 9 }, 3, { 100, 200, 300 } };
+    check_i64(out.x, 77, "struct nested init");
+    check_i64((i64)out.in.a, -5, "struct nested field");
+    check_i64((i64)out.in.b, 9, "struct nested field2");
+    check_i64((i64)out.tag, 3, "struct tag");
+    check_i64(out.arr[0] + out.arr[1] + out.arr[2], 600, "struct array field");
+    Outer* op = &out;
+    check_i64(op->x, 77, "arrow");
+    op->x = 88;
+    op->arr[1] = 222;
+    check_i64(out.x, 88, "arrow store");
+    check_i64(out.arr[1], 222, "arrow array store");
+    Outer out2 = out;
+    out2.x = 99;
+    check_i64(out.x, 88, "struct deep copy independent");
+    check_i64(out2.x, 99, "struct deep copy value");
+    Node n3 = { 30, null };
+    Node n2 = { 20, &n3 };
+    Node n1 = { 10, &n2 };
+    check_i64(n1.val + n1.next->val + n1.next->next->val, 60, "self referential struct list");
+    check(n1.next->next->next == null, "list tail null");
+
+    // 8. Functions, args, recursion, 64-bit values.
+    check_i64(add3(1, 2, 3), 10203, "3 args");
+    check_i64(mix8(1, 2, 3, 4, 5, 6, 7, 8), 204, "mix8");
+    check_i64(mix8(8, 7, 6, 5, 4, 3, 2, 1), 120, "mix8 rev");
+    check_i64(sum8(1, 2, 3, 4, 5, 6, 7, 8), 36, "sum8");
+    check(is_even(42), "bool fn even");
+    check(!is_even(7), "bool fn odd");
+    check_i64(later_add(40, 2), 47, "forward call");
+    check_i64(fact(10), 3628800, "factorial");
+    check_i64(fact(20), 2432902008176640000, "factorial 20");
+    check_i64(pressure(), 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14 + 15 + 16 + 17 + 18 + 19 + 20 + 21 + 22 + 23 + 24 + 25 + 26 + 27 + 28 + 29 + 30 + 31 + 32 + 305, "pressure");
+    check_i64(big_frame(7) > 0 ? 1 : 0, 1, "big frame");
+
+    // 9. Memory and string runtime.
+    u8* mem = alloc(256);
+    check(mem != null, "alloc");
+    memset(mem, 0xaa, 64);
+    check_u64((u64)mem[0], 0xaa, "memset 0");
+    check_u64((u64)mem[63], 0xaa, "memset 63");
+    check_u64((u64)mem[64], 0, "memset bounds");
+    memcpy(mem + 100, mem, 64);
+    check_u64((u64)mem[100], 0xaa, "memcpy");
+    check_u64((u64)mem[163], 0xaa, "memcpy end");
+    check_i64(memcmp(mem, mem + 100, 64), 0, "memcmp eq");
+    mem[101] = 0xbb;
+    check(memcmp(mem, mem + 100, 64) != 0, "memcmp ne");
+    mem[0] = 1;
+    mem[1] = 2;
+    mem[2] = 3;
+    mem[3] = 4;
+    memmove(mem + 2, mem, 2);
+    check_u64((u64)mem[2], 1, "memmove overlap fwd0");
+    check_u64((u64)mem[3], 2, "memmove overlap fwd1");
+    memmove(mem, mem + 2, 2);
+    check_u64((u64)mem[0], 1, "memmove overlap back0");
+    check_u64((u64)mem[1], 2, "memmove overlap back1");
+    u8* sd = strdup("vela-lang");
+    check(sd != null, "strdup alloc");
+    check_i64(strcmp(sd, "vela-lang"), 0, "strdup value");
+    check_u64(strlen(sd), 9, "strlen");
+    check(strncmp("abcdef", "abcxyz", 3) == 0, "strncmp eq");
+    check(strncmp("abcdef", "abcxyz", 4) != 0, "strncmp ne");
+    u8 sbuf[16];
+    strcpy(sbuf, "copy");
+    check_i64(strcmp(sbuf, "copy"), 0, "strcpy");
+
+    // 10. Runtime syscalls: file IO, seek, rename, unlink.
+    u8* path = "langtest.tmp";
+    u8* path2 = "langtest.tmp2";
+    i64 fd = open(path, O_WRONLY | O_CREATE | O_TRUNC);
+    check(fd >= 0 ? true : false, "open write");
+    if (fd >= 0) {
+        check_i64(write(fd, "VelaLang file!", 14), 14, "write file");
+        close(fd);
+        fd = open(path, O_RDONLY);
+        check(fd >= 0 ? true : false, "open read");
+        u8 rbuf[32];
+        memset(rbuf, 0, 32);
+        i64 n = read(fd, rbuf, 32);
+        check_i64(n, 14, "read file len");
+        check_i64(strcmp(rbuf, "VelaLang file!"), 0, "read file data");
+        check_i64(lseek(fd, 0, SEEK_SET), 0, "lseek set");
+        u8 hdr[5];
+        check_i64(read(fd, hdr, 4), 4, "read after seek");
+        hdr[4] = 0;
+        check_i64(strcmp(hdr, "Vela"), 0, "read header");
+        close(fd);
+        check_i64(rename(path, path2), 0, "rename");
+        check_i64(unlink(path2), 0, "unlink");
+        check(open(path, O_RDONLY) < 0 ? true : false, "unlinked absent");
+    }
+
+    // 11. Runtime traps in child processes (fork/wait).
+    // Array bounds trap -> 134.
+    i64 pid = fork();
+    if (pid == 0) {
+        i64 a[4];
+        a[0] = 1;
+        i64 idx = 4;
+        a[idx] = 2;
+        exit(0);
+    }
+    check(pid > 0 ? true : false, "fork oob");
+    if (pid > 0) {
+        i64 st = 0;
+        i64 wp = wait(&st);
+        check(wp == pid ? true : false, "wait oob pid");
+        check_i64(st, 134, "bounds trap exit");
+    }
+    // Division by zero -> 135.
+    pid = fork();
+    if (pid == 0) {
+        i64 zero = 0;
+        i64 v = 100 / zero;
+        exit((i64)v);
+    }
+    check(pid > 0 ? true : false, "fork div0");
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 135, "div0 trap exit");
+    }
+    // Shift count out of range -> 136.
+    pid = fork();
+    if (pid == 0) {
+        i64 sh = 64;
+        u64 v = (u64)1 << sh;
+        exit((i64)v);
+    }
+    check(pid > 0 ? true : false, "fork shift");
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 136, "shift trap exit");
+    }
+
+    // Global array and negative-index bounds traps -> 134.
+    pid = fork();
+    if (pid == 0) {
+        i64 gi = 4;
+        g_arr[gi] = 1;
+        exit(0);
+    }
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 134, "global bounds trap");
+    }
+    pid = fork();
+    if (pid == 0) {
+        i64 la[4];
+        la[0] = 1;
+        i64 ni = -1;
+        la[ni] = 2;
+        exit(0);
+    }
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 134, "negative index trap");
+    }
+    // Modulo by zero -> 135.
+    pid = fork();
+    if (pid == 0) {
+        i64 zero = 0;
+        i64 v = 9 % zero;
+        exit((i64)v);
+    }
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 135, "mod0 trap exit");
+    }
+    // u8 shift by 8 -> 136.
+    pid = fork();
+    if (pid == 0) {
+        u8 v = 1;
+        u64 sh = 8;
+        u64 r = (u64)(v << sh);
+        exit((i64)r);
+    }
+    if (pid > 0) {
+        i64 st = 0;
+        wait(&st);
+        check_i64(st, 136, "u8 shift trap");
+    }
+
+    // 12. Pipe IPC.
+    i64 fds[2];
+    check_i64(pipe(fds), 0, "pipe");
+    i64 pfd = fork();
+    if (pfd == 0) {
+        close(fds[0]);
+        i64 wr = write(fds[1], "pipe", 4);
+        close(fds[1]);
+        exit(wr == 4 ? 0 : 1);
+    }
+    if (pfd > 0) {
+        close(fds[1]);
+        u8 pbuf[8];
+        memset(pbuf, 0, 8);
+        i64 got = read(fds[0], pbuf, 4);
+        close(fds[0]);
+        i64 pst = 0;
+        wait(&pst);
+        check_i64(got, 4, "pipe read len");
+        check(memcmp(pbuf, "pipe", 4) == 0, "pipe data");
+        check_i64(pst, 0, "pipe child status");
+    } else {
+        check(false, "fork pipe");
+    }
+
+    // 13. exec argv + exit status propagation.
+    i64 epid = fork();
+    if (epid == 0) {
+        u8* cargv[3];
+        cargv[0] = "langtest";
+        cargv[1] = "--exit42";
+        cargv[2] = null;
+        exec("/langtest", cargv);
+        exit(99);
+    }
+    if (epid > 0) {
+        i64 est = 0;
+        i64 ewp = wait(&est);
+        check(ewp == epid ? true : false, "exec wait pid");
+        check_i64(est, 42, "exec exit status");
+    } else {
+        check(false, "fork exec");
+    }
+
+    // 14. Entry arguments sanity.
+    check(argc >= 1 ? true : false, "argc");
+    check(argv != null && argv[0] != null ? true : false, "argv0");
+
+    if (failures == 0) {
+        println("LANGTEST PASS");
+        return 0;
+    }
+    eprint("LANGTEST FAIL count=");
+    print_i64(failures);
+    putchar(10);
+    return 1;
+}

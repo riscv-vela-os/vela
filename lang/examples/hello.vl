@@ -1,0 +1,4 @@
+i64 main(i64 argc, u8** argv) {
+    println("Hello from VelaLang on Vela OS!");
+    return 0;
+}

@@ -2,7 +2,7 @@
 
 > 代码仓库：<https://github.com/riscv-vela-os/vela> · 安全说明：[SECURITY.md](SECURITY.md)
 >
-> 同组织生态工具（已原生移植并默认打包进 Vela 系统）：<https://github.com/riscv-vela-os/vela-top>（Zig btop 风格监控器）· <https://github.com/riscv-vela-os/vela-ed>（Zig Vim 风格模态编辑器）
+> 同组织生态工具（已原生移植并默认打包进 Vela 系统）：<https://github.com/riscv-vela-os/vela-top>（Zig btop 风格监控器）· <https://github.com/riscv-vela-os/vela-ed>（Zig Vim 风格模态编辑器）· <https://github.com/riscv-vela-os/vela-lang>（VelaLang 语言与原生编译器 `velac`）
 
 用 Zig 实现的、基于 [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) 架构的单内核操作系统：
 
@@ -14,6 +14,7 @@
 - **USB 网络（Duo 64M / Duo 256M）**：默认 **CDC-NCM + DHCP**（与官方 V1.1.2+ 镜像一致），可选 `-Dduo-usb-net=rndis` 构建 RNDIS；板端 IP 均为 `192.168.42.1`，主机自动获取 `192.168.42.x`
 - **常用命令与 Shell**：`top`、`ps`、`free`、`df`、`uname`、`uptime`、`sleep`、`clear`、`touch`、`cp`、`scp`、`whoami`、`hostname` 等；交互式 shell 在 SSH PTY 下提供 bash 风格行编辑（方向键/Home/End/Ctrl-A/E/U/K/W、Delete、UTF-8 删除）、Tab 补全、上下键与 `!!`/`!N` 历史、别名、引号/转义/`$VAR`/`${VAR}`/`$?`/`$$`/`~` 展开、`;`/`&&`/`||`/`|`/`&`/`()`、`<`/`>`/`>>`/`2>`/`2>>`/`2>&1` 重定向与内建命令；串口/管道非 PTY 时回退行模式并保留 `root@vela:<cwd># ` 提示符
 - **默认携带的原生工具**：`vela-top`（原生系统监控 TUI，读取 `meminfo`/`procinfo`/`fsinfo`，支持 `--once`/`--no-color`/`--delay`/`--iterations` 与交互按键）和 `vela-ed`（原生 Vim 风格模态文本编辑器，支持 `:w`/`:wq`/`:q` 等核心编辑与 `rename` 原子保存）；二者均为 Zig `ReleaseSafe`、stripped、软件浮点目标（内核不保存用户 FPU 状态），用户栈仍为 3 页
+- **VelaLang 与自带编译器 `velac`**：Vela 默认 `fs.img` 内置 `/velac`（Zig 编写、软浮点、无 libc 的 freestanding 原生编译器，源码随仓库 vendoring 在 `lang/velac/`）与 `/hello.vl`、`/fib.vl`、`/copy.vl`、`/langtest.vl` 示例；在 Vela shell 内可直接 `velac hello.vl -o hello && ./hello` 编译运行。语言为强类型 C 风格，直接生成 RV64IM 静态 ELF（自带运行时与边界/除零/移位检查），仓库：<https://github.com/riscv-vela-os/vela-lang>
 - **原生 HTTP 示例**：`vela-httpd`（`user/vela-httpd.zig`，无 libc/无堆、poll 单进程、4 客户端上限与超时；提供 `/`、`/health`、`/api/status`、`/favicon.ico`；`zig build httpd` 构建，也包含在 Duo 64M 持久化 p2 整卡镜像中，默认不自动启动且无认证/TLS）
 - **默认凭据**：用户名 `root`，密码 `milkv`（与官方 Milk-V 镜像默认密码一致；在 `user/sshd.zig` 中修改）
 - **项目名称**：**Vela**（代码/主机名/命令标识统一使用小写 `vela`）
@@ -69,7 +70,7 @@
 ### 构建并启动
 
 ```bash
-zig build mkfs user image initcode kernel   # 构建 mkfs、用户程序（sshd/scp/vela-top/vela-ed 等）、fs.img、内核
+zig build mkfs user image initcode kernel   # 构建 mkfs、用户程序（sshd/scp/vela-top/vela-ed/velac 等）、fs.img、内核
 zig build qemu                              # 启动 QEMU，串口是当前终端
 ```
 
@@ -102,6 +103,23 @@ root@vela:/# help              # shell 内建命令与常用命令
 root@vela:/# vela-top --once --no-color   # 原生系统监控单帧输出
 root@vela:/# vela-ed file.txt             # 原生模态编辑器（:wq 保存退出）
 ```
+
+### 使用内置 VelaLang 编译器 `velac`
+
+```text
+root@vela:/# velac --version
+velac 0.1.0 (VelaLang for Vela OS)
+root@vela:/# velac hello.vl -o hello
+root@vela:/# ./hello
+Hello from VelaLang on Vela OS!
+root@vela:/# velac fib.vl -o fib && ./fib 40
+fib(40) = 102334155
+root@vela:/# velac langtest.vl -o langtest && ./langtest
+LANGTEST PASS
+```
+
+`velac` 默认输出名为去掉 `.vl` 后缀的路径，可用 `-o` 指定；`velac --help` 查看选项。`langtest.vl` 覆盖类型/全局重定位/结构体/指针/数组、`fork/exec/wait/pipe`、文件 IO 及越界/除零/移位陷阱状态码（134/135/136）回归；`copy.vl` 演示文件复制。VelaLang 的完整语言参考与安全说明见 <https://github.com/riscv-vela-os/vela-lang>。Vela 版 `velac` 启动时通过 `sbrk` 申请 1 MiB 堆栈运行编译管线，避免 12 KiB 用户栈限制，进程退出后由内核回收。
+
 
 ### 自动端到端测试
 
@@ -378,6 +396,9 @@ kernel/
   fs/                     xv6 日志文件系统（128 块日志、双级间接、68B dinode）、sdprobe 探测校验、FsInfo
   sys/                    系统调用（文件、进程、网络 socket/poll、meminfo/procinfo/fsinfo）
   lock/                   自旋锁、睡眠锁
+lang/
+  velac/                 VelaLang 编译器源码（vendored from riscv-vela-os/vela-lang）
+  examples/              hello.vl / fib.vl / copy.vl / langtest.vl（打包进 fs.img）
 user/
   sshd.zig / sshlib.zig   SSH 服务端与通用协议库（rekey/SFTP/转发）
   scp.c                  legacy SCP 远程端（scp -t/-f）

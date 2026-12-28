@@ -1,0 +1,52 @@
+// copy.vl: copy a file using the VelaLang runtime (alloc + read/write).
+i64 main(i64 argc, u8** argv) {
+    if (argc != 3) {
+        eprintln("usage: copy SRC DST");
+        return 2;
+    }
+    i64 in = open(argv[1], O_RDONLY);
+    if (in < 0) {
+        eprintln("copy: cannot open source");
+        return 1;
+    }
+    i64 out = open(argv[2], O_WRONLY | O_CREATE | O_TRUNC);
+    if (out < 0) {
+        eprintln("copy: cannot open destination");
+        close(in);
+        return 1;
+    }
+    u8* buf = alloc(4096);
+    if (buf == null) {
+        eprintln("copy: out of memory");
+        close(in);
+        close(out);
+        return 1;
+    }
+    i64 total = 0;
+    i64 n = read(in, buf, 4096);
+    while (n > 0) {
+        i64 off = 0;
+        while (off < n) {
+            i64 w = write(out, buf + off, n - off);
+            if (w <= 0) {
+                eprintln("copy: write error (disk full?)");
+                close(in);
+                close(out);
+                return 1;
+            }
+            off = off + w;
+        }
+        total = total + n;
+        n = read(in, buf, 4096);
+    }
+    close(in);
+    close(out);
+    if (n < 0) {
+        eprintln("copy: read error");
+        return 1;
+    }
+    print("copied ");
+    print_i64(total);
+    println(" bytes");
+    return 0;
+}

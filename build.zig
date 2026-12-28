@@ -359,6 +359,39 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // velac (VelaLang compiler, vendored from riscv-vela-os/vela-lang) --------
+    var velac_bin_path: std.Build.LazyPath = undefined;
+    {
+        const velac_module = b.createModule(.{
+            .root_source_file = b.path("lang/velac/main_vela.zig"),
+            .target = vela_soft,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+            .code_model = .medium,
+            .omit_frame_pointer = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        });
+        velac_module.addAssemblyFile(b.path("lang/velac/start_vela.S"));
+        const exe = b.addExecutable(.{
+            .name = "_velac",
+            .root_module = velac_module,
+        });
+        velac_bin_path = exe.getEmittedBin();
+        exe.setLinkerScript(b.path("user/user.ld"));
+        exe.link_z_max_page_size = 4096;
+        exe.link_function_sections = true;
+        exe.link_data_sections = true;
+        exe.link_gc_sections = true;
+        exe.entry = .{ .symbol_name = "main" };
+        build_user_step.dependOn(&b.addInstallArtifact(exe, .{
+            .dest_dir = .{
+                .override = .{ .custom = "user" },
+            },
+        }).step);
+    }
+
     // vela-top (native Vela system monitor) ------------------------------------
     var vela_top_bin_path: std.Build.LazyPath = undefined;
     {
@@ -478,6 +511,11 @@ pub fn build(b: *std.Build) void {
         create_image_cmd.addFileArg(sshd_bin_path);
         create_image_cmd.addFileArg(vela_top_bin_path);
         create_image_cmd.addFileArg(vela_ed_bin_path);
+        create_image_cmd.addFileArg(velac_bin_path);
+        create_image_cmd.addFileArg(b.path("lang/examples/hello.vl"));
+        create_image_cmd.addFileArg(b.path("lang/examples/fib.vl"));
+        create_image_cmd.addFileArg(b.path("lang/examples/copy.vl"));
+        create_image_cmd.addFileArg(b.path("lang/examples/langtest.vl"));
         create_image_cmd.step.dependOn(build_mkfs_step);
 
         // Also place fs.img in the project root for QEMU and manual tools.

@@ -402,4 +402,16 @@ sleep 1.0
 grep -aq 'vela-top' "$TMPDIR_TEST/vtop.out"
 echo "   vela-top and vela-ed OK"
 
+sleep 1.0
+echo "== test 15: bundled VelaLang compiler velac =="
+out="$(run_ssh root@127.0.0.1 'velac --version; velac hello.vl -o hello; ./hello; velac fib.vl -o fib; ./fib 10; velac langtest.vl -o langtest; ./langtest')"
+echo "$out" | grep -q 'velac 0.1.0'
+echo "$out" | grep -q 'Hello from VelaLang on Vela OS!'
+echo "$out" | grep -q 'fib(10) = 55'
+echo "$out" | grep -q 'LANGTEST PASS'
+sleep 1.0
+out="$(run_ssh root@127.0.0.1 'velac copy.vl -o copy; ./copy README VCOPY; wc VCOPY; rm VCOPY')"
+echo "$out" | grep -q 'copied 2292 bytes'
+echo "   velac compile/run OK"
+
 echo "ALL QEMU/SSH TESTS PASSED (platform=$PLATFORM)"
